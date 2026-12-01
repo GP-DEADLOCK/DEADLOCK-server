@@ -1,0 +1,37 @@
+# Visual Studio local settings and caches
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.db-shm
+*.VC.db-wal
+*.VC.opendb
+ipch/
+
+# C++ build directories
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+Win32/
+[Bb]uild/
+[Oo]ut/
+
+# C++ compiler and linker output
+*.obj
+*.pch
+*.ipch
+*.pdb
+*.idb
+*.ilk
+*.tlog
+*.lastbuildstate
+*.iobj
+*.ipdb
+*.res
+*.exp
+*.lib
+*.dll
+*.exe
