@@ -1,0 +1,48 @@
+name: Feature Template
+description: 기능 추가 시 사용하는 이슈 템플릿
+title: "[Feat] "
+labels:
+  - feature
+body:
+  - type: input
+    id: summary
+    attributes:
+      label: "📦 어떤 기능을 추가하나요?"
+      description: "추가할 기능을 한 줄로 설명해주세요."
+      placeholder: "ex. 카드 공개 시 과일 집계와 종 권한 갱신 구현"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: "📌 작업할 내용"
+      description: "구체적인 작업 내용을 작성해주세요."
+      placeholder: |
+        ex.
+        - 플레이어의 이전 공개 카드를 새 카드로 교체
+        - 이전 카드의 과일 수를 빼고 새 카드의 과일 수를 더함
+        - 완성 세트 수가 증가하면 현재 전체 세트 합으로 공용 종 권한 생성
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: "🐻 추가 설명"
+      description: "필요하면 자세한 배경이나 참고 내용을 적어주세요."
+      placeholder: "ex. 노션 04절의 최신 공개 카드 집계와 권한 생성 규칙 참고"
+    validations:
+      required: false
+
+  - type: textarea
+    id: done
+    attributes:
+      label: "✅ 완료 조건"
+      description: "어떤 상태가 되면 이 이슈가 완료인지 작성해주세요."
+      placeholder: |
+        - [ ] 기능이 정상적으로 동작한다
+        - [ ] 주요 시나리오를 확인한다
+        - [ ] 기존 기능과 충돌하지 않는다
+    validations:
+      required: true
