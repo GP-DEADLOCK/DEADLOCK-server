@@ -1,0 +1,12 @@
+scenario,measurement,value,unit
+last_survivor,peak_zombie_speed,3.2,tiles_per_second
+power,peak_zombie_speed,3.20003,tiles_per_second
+default,grace,5,seconds
+default,zombie_a_distance_in_one_second,2.80003,tiles
+default,max_zombie_a_step,0.0466671,tiles
+default,zombie_a_chase_distance_in_one_second,2.80002,tiles
+attack,zombie_bite_interval,90,ticks
+choke_7_10,recovered,3,edges
+choke_7_10,unblocked,3,edges
+choke_7_10,blocked,15,edges
+choke_7_10,expired,3,edges
