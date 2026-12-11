@@ -186,7 +186,7 @@ void contention() {
     s=snapshot();
     check(s.ammoStock==0 && s.actors[0].ammo+s.actors[1].ammo==24,"one shared ammo reservation");
     goTo(0,at(3,4)); goTo(1,at(4,5));
-    input(0,0,0,0,Use); input(1,0,0,0,Use); tick();
+    input(0,0,0,Use,Use); input(1,0,0,Use,Use); tick(TickRate);
     check(snapshot().fuses==1,"same furniture grants one fuse");
     ShutdownGame();
     config.time=.1f;
@@ -196,7 +196,7 @@ void contention() {
     RequestStopGame();
     check(!UpdateGame(0),"stop releases current session");
 }
-std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nullptr) {
+std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nullptr,float* measuredSoloSpeed=nullptr) {
     using laboratory::at;
     GameConfig config;
     config.parallel=parallel;
@@ -214,7 +214,7 @@ std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nu
     for(unsigned i=0;i<laboratory::furniture.size();++i) {
         int tile=laboratory::furniture[i];
         goTo(0,tile+Width);
-        input(0,0,0,Use,Use); tick();
+        input(0,0,0,Use,Use); tick(TickRate);
         check(snapshot().tiles[tile]==Searched,"furniture searched once");
         while(int count=PollGameEvents(events.data(),int(events.size())))
             for(int j=0;j<count;++j) {
@@ -255,6 +255,20 @@ std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nu
     check(completions==1,"single power completion event");
     goTo(1,laboratory::exit);
     check(snapshot().actors[1].escaped && snapshot().actors[5].target==0,"one escaped and retargeted");
+    auto solo=snapshot();
+    float peakSoloSpeed=0;
+    for(int frame=0;frame<10;++frame) {
+        tick();
+        auto next=snapshot();
+        for(int i=2;i<6;++i) {
+            check(next.actors[i].target==0,"survivor is the only pursuit target");
+            peakSoloSpeed=std::max(peakSoloSpeed,TickRate*std::hypot(
+                next.actors[i].x-solo.actors[i].x,next.actors[i].y-solo.actors[i].y));
+        }
+        solo=next;
+    }
+    check(std::abs(peakSoloSpeed-config.powerChaseSpeed)<.002f,"measured survivor pursuit velocity");
+    if(measuredSoloSpeed) *measuredSoloSpeed=peakSoloSpeed;
     goTo(0,laboratory::exit);
     check(snapshot().phase==Win,"both escaped");
     ShutdownGame();
@@ -263,11 +277,12 @@ std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nu
 }
 void balanceAndDetour() {
     using laboratory::at;
-    std::ofstream csv("lab48-interior-validation.csv");
+    std::ofstream csv("lab48-difficulty-validation.csv");
     check(bool(csv),"validation CSV");
     csv<<"scenario,measurement,value,unit\n";
-    float powerSpeed=0;
-    play(1,42,&powerSpeed);
+    float powerSpeed=0, soloSpeed=0;
+    play(1,42,&powerSpeed,&soloSpeed);
+    csv<<"last_survivor,peak_zombie_speed,"<<soloSpeed<<",tiles_per_second\n";
     csv<<"power,peak_zombie_speed,"<<powerSpeed<<",tiles_per_second\n";
     GameConfig config;
     check(InitializeGame(&config,sizeof config) && StartGame(42),"default balance start");
@@ -287,8 +302,8 @@ void balanceAndDetour() {
         maxStep=std::max(maxStep,step);
         previous=current;
     }
-    check(std::abs(traveled-config.patrolSpeed)<.002f &&
-          maxStep<=config.patrolSpeed/TickRate+.00001f,"measured zombie patrol velocity");
+    check(std::abs(traveled-config.zombieSpeed)<.002f &&
+          maxStep<=config.zombieSpeed/TickRate+.00001f,"measured persistent pursuit velocity");
     csv<<"default,grace,5,seconds\n"
        <<"default,zombie_a_distance_in_one_second,"<<traveled<<",tiles\n"
        <<"default,max_zombie_a_step,"<<maxStep<<",tiles\n";
@@ -344,6 +359,14 @@ void balanceAndDetour() {
           "live route excludes barricade");
     check(std::find(before.paths,before.paths+before.pathCounts[0],choke)!=before.paths+before.pathCounts[0],
           "original live path used choke");
+    input(0,0,0,0,Use); tick();
+    auto recovered=snapshot();
+    check(recovered.tiles[choke]==Floor && recovered.mapVersion==blocked.mapVersion+1 &&
+          recovered.pathCounts[0]==before.pathCounts[0] && recovered.actors[0].barriers==config.barriers,
+          "active zombie replans immediately after recovery");
+    csv<<"choke_7_10,recovered,"<<recovered.pathCounts[0]<<",edges\n";
+    input(0,0,0,0,Build); tick();
+    blocked=snapshot();
     input(0,0,-1); tick(12);
     check(snapshot().actors[0].y>=11.22f,"character cannot cross barricade");
     input(0,0,0);
@@ -382,6 +405,7 @@ void verifyAwareness() {
     config.patrolSpeed=.001f;
     config.biteDelay=100;
     config.barrierTime=20;
+    config.persistentChase=0;
     auto releaseGrace=[&] {
         int used=int(std::lround((config.time-snapshot().remaining)*TickRate));
         tick(20*TickRate-used+1);
@@ -456,9 +480,78 @@ void verifyAwareness() {
     ShutdownGame();
     std::cout<<"PASS zombie perception, memory, interception and doorway movement\n";
 }
+void recoveryAndSearch() {
+    using laboratory::at;
+    const int barrier=at(24,28);
+    GameConfig config;
+    config.graceTime=90;
+    config.fuses=15;
+    config.barrierTime=.25f;
+    auto stageBarrier=[&] {
+        check(InitializeGame(&config,sizeof config) && StartGame(42),"recovery fixture");
+        goTo(0,at(23,28)); goTo(1,at(25,28));
+        input(0,1,0); input(1,-1,0); tick();
+        input(0,0,0,0,Build); input(1,0,0); tick();
+        check(snapshot().tiles[barrier]==Barrier,"recovery fixture barrier");
+    };
+    stageBarrier();
+    input(0,0,0,0,Use); input(1,0,0,0,Use); tick();
+    auto s=snapshot();
+    check(s.tiles[barrier]==Floor && s.mapVersion==2 && s.barrierStock==config.barrierStock &&
+          s.actors[0].barriers+s.actors[1].barriers==4,"simultaneous recovery returns exactly one item");
+    std::array<GameEvent,16> events;
+    int recoveries=0;
+    for(int n=PollGameEvents(events.data(),int(events.size()));n>0;--n)
+        recoveries+=events[n-1].kind==RecoveredBarrier;
+    check(recoveries==1,"single recovery event");
+    ShutdownGame();
+
+    stageBarrier();
+    input(0,0,0,0,Build); input(1,0,0,0,Use); tick();
+    s=snapshot();
+    check(s.tiles[barrier]==Barrier && s.mapVersion==3 && s.actors[1].barriers==3 &&
+          s.actors[0].barriers==0,"cross-owner recovery then same-cell placement");
+    ShutdownGame();
+
+    stageBarrier();
+    tick(14);
+    input(1,0,0,0,Use); tick();
+    s=snapshot();
+    check(s.tiles[barrier]==Floor && s.mapVersion==2 && s.actors[1].barriers==2,
+          "expiry wins on expiration tick and returns no inventory");
+    ShutdownGame();
+
+    stageBarrier();
+    input(1,0,0,0,Use);
+    RequestStopGame();
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"restart with pending recovery");
+    tick();
+    s=snapshot();
+    check(s.mapVersion==0 && s.actors[0].barriers==2 && s.actors[1].barriers==2,
+          "pending recovery cannot cross session boundary");
+
+    goTo(0,at(3,4)); goTo(1,at(4,5));
+    const int furniture=snapshot().interactTiles[0];
+    check(furniture>=0 && snapshot().tiles[furniture]==Furniture,"furniture fixture");
+    input(0,0,0,Use,Use); tick(30);
+    check(std::abs(snapshot().searchProgress[0]-.5f)<.001f,"half-second search progress");
+    input(0,0,0); tick();
+    check(snapshot().tiles[furniture]==Furniture && snapshot().searchProgress[0]==0,"release cancels search");
+    auto before=snapshot();
+    input(0,0,1,Use|Shoot,Use); input(1,0,0,Use,Use); tick(59);
+    s=snapshot();
+    check(s.tiles[furniture]==Furniture && s.fuses==0 && s.actors[0].y==before.actors[0].y &&
+          s.actors[0].ammo==before.actors[0].ammo,"search locks movement and firing for 59 ticks");
+    tick();
+    s=snapshot();
+    check(s.tiles[furniture]==Searched && s.fuses==1 && s.searchProgress[0]==0 &&
+          s.searchProgress[1]==0,"concurrent search completes once at 60 ticks");
+    ShutdownGame();
+    std::cout<<"PASS simultaneous recovery, expiry, replacement, restart and furniture hold\n";
+}
 void benchmark() {
     using Clock=std::chrono::steady_clock;
-    std::ofstream csv("lab48-interior-benchmarks.csv");
+    std::ofstream csv("lab48-difficulty-benchmarks.csv");
     check(bool(csv),"open CSV");
     csv<<"experiment,size,mode,workers,iterations,microseconds,checksum\n";
     for(int size:{32,64,128}) for(int dynamic:{0,1}) for(int workers:{1,2,4}) {
@@ -576,7 +669,7 @@ int main() try {
     contention(); std::cout<<"PASS shared fuse, stock and barrier, expiry and timeout\n";
     verifyLayout(); std::cout<<"PASS 48x36 layout and hidden state\n";
     auto layout=play(0,42); check(layout==play(1,42),"fixed seed replay"); check(layout!=play(1,123),"changed seed changes hidden sites");
-    balanceAndDetour(); verifyAwareness(); benchmark(); std::cout<<"PASS lab48 validation and benchmarks\n";
+    balanceAndDetour(); verifyAwareness(); recoveryAndSearch(); benchmark(); std::cout<<"PASS lab48 validation and benchmarks\n";
 } catch(const std::exception& failure) {
     ShutdownGame();
     std::cerr<<failure.what()<<'\n';

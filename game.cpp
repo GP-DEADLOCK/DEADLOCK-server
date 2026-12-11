@@ -148,6 +148,8 @@ struct Game {
     std::array<Input,2> inputs{};
     std::array<bool,Cells> hidden{};
     std::array<float,Cells> expiry{};
+    struct FurnitureSearch { int tile=-1; int ticks=0; };
+    std::array<FurnitureSearch,2> searches{};
     std::array<uint64_t,6> cooldown{}, stunned{};
     std::array<int,4> goals{}, lastGoal{};
     std::array<uint64_t,4> goalVersion{}, lastGoalVersion{};
@@ -155,7 +157,9 @@ struct Game {
         int mode = Patrol, observed = -1, patrolIndex = 0, target = -1, yieldGoal = -1;
         float seenX = 0, seenY = 0, headingX = 0, headingY = 0;
         uint64_t seenUntil = 0, searchUntil = 0, changeGoal = 0, motionRetry = 0, yieldUntil = 0;
-        uint64_t patrolDeparture = 0;
+        uint64_t patrolDeparture = 0, deliveredAt = 0;
+        float lead = 0;
+        int tacticalMap = -1, tacticalGoal = -1;
         int previousPatrol = -1, patrolDestination = -1;
         unsigned wait = 0;
     };
@@ -179,6 +183,7 @@ struct Game {
 
     explicit Game(GameConfig cfg) : config(cfg), ammoStock(cfg.ammoStock), barrierStock(cfg.barrierStock) {
         view.phase = Ready;
+        std::fill_n(view.interactTiles,2,-1);
         view.operatorId = -1;
         view.maxHp = cfg.hp;
     }
@@ -307,27 +312,54 @@ struct Game {
         float enter=1.f-.5001f/std::max(.5001f,std::max(std::abs(dx),std::abs(dy)));
         return visible(actor.x,actor.y,actor.x+dx*enter,actor.y+dy*enter);
     }
-    void interact(int i) {
-        auto& actor=view.actors[i];
+    int interactionTarget(const Actor& actor) const {
+        if(actor.escaped) return -1;
         int best=-1;
         float nearest=config.useRange;
         for(int at=0;at<Cells;++at) {
             int tile=view.tiles[at];
-            if(tile!=Furniture && tile!=Generator && tile!=Ammo && tile!=Supply) continue;
+            if(tile!=Furniture && tile!=Generator && tile!=Ammo && tile!=Supply && tile!=Barrier) continue;
             float d=distance(actor,at);
-            if(d>nearest || !canUse(actor,at)) continue;
+            if(d>nearest || (d==nearest && best>=0) || !canUse(actor,at)) continue;
             nearest=d;
             best=at;
         }
-        if(best<0) return;
-        switch(view.tiles[best]) {
-        case Furniture:
-            view.tiles[best]=Searched;
-            if(hidden[best]) {
-                hidden[best]=false;
+        return best;
+    }
+    bool nearGenerator(int i) const {
+        return !view.actors[i].escaped && std::any_of(laboratory::generatorFootprint.begin(),
+            laboratory::generatorFootprint.end(),[&](int at) { return canUse(view.actors[i],at); });
+    }
+    void removeBarrier(int at) {
+        view.tiles[at]=Floor;
+        expiry[at]=0;
+        ++view.mapVersion;
+    }
+    void finishSearches() {
+        for(int i=0;i<2;++i) {
+            auto& search=searches[i];
+            if(search.tile<0 || view.phase>=Win || view.tiles[search.tile]!=Furniture) {
+                search={};
+                continue;
+            }
+            if(search.ticks<TickRate) continue;
+            int at=search.tile;
+            search={};
+            view.tiles[at]=Searched;
+            if(hidden[at]) {
+                hidden[at]=false;
                 event(Found,i,++view.fuses);
                 if(view.phase==Search && view.fuses==view.required) view.phase=Gather;
             } else event(Empty,i);
+        }
+    }
+    void interact(int i,int best) {
+        auto& actor=view.actors[i];
+        switch(view.tiles[best]) {
+        case Barrier:
+            removeBarrier(best);
+            ++actor.barriers;
+            event(RecoveredBarrier,i,best);
             break;
         case Ammo:
             if(ammoStock.take()) {
@@ -342,8 +374,7 @@ struct Game {
             }
             break;
         case Generator:
-            if(view.phase==Gather && std::any_of(laboratory::generatorFootprint.begin(),
-                laboratory::generatorFootprint.end(),[&](int tile) { return canUse(view.actors[1-i],tile); })) {
+            if(view.phase==Gather && nearGenerator(1-i)) {
                 if(!mounted) {
                     mounted=true;
                     mountedTick=tickNumber;
@@ -412,6 +443,49 @@ struct Game {
         }
         return start;
     }
+    int persistentGoal(int j,int start,const Actor& player,const std::array<int32_t,Cells>& grid) {
+        auto& memory=awareness[j];
+        const bool deliver=memory.observed<0 || tickNumber>=memory.deliveredAt+ticksFor(config.targetPeriod);
+        if(deliver) {
+            float dx=player.x-memory.seenX, dy=player.y-memory.seenY;
+            float length=std::hypot(dx,dy);
+            bool moving=memory.observed>=0 && length>.01f;
+            memory.headingX=moving?dx/length:0;
+            memory.headingY=moving?dy/length:0;
+            memory.lead=moving?std::clamp(length*TickRate*.7f/float(tickNumber-memory.deliveredAt),2.f,3.f):0;
+            memory.observed=cell(player.x,player.y);
+            memory.seenX=player.x;
+            memory.seenY=player.y;
+            memory.deliveredAt=tickNumber;
+        }
+        memory.mode=Chase;
+        int direct=memory.observed;
+        if(j!=1 && j!=3) return direct;
+        if(deliver || memory.tacticalMap!=view.mapVersion) {
+            memory.tacticalMap=view.mapVersion;
+            memory.tacticalGoal=direct;
+            if(memory.lead>0) {
+                // The blocker looks beyond the interception point for an exit from the current corridor.
+                float lead=memory.lead+(j==3?1.5f:0.f);
+                float aheadX=memory.seenX+memory.headingX*lead;
+                float aheadY=memory.seenY+memory.headingY*lead;
+                float best= j==1 ? 2.5f : 5.f;
+                for(int at:laboratory::chokes) {
+                    float dx=at%Width+.5f-memory.seenX,dy=at/Width+.5f-memory.seenY;
+                    float score=std::hypot(at%Width+.5f-aheadX,at/Width+.5f-aheadY);
+                    if(at==start || score>=best || dx*memory.headingX+dy*memory.headingY<1 ||
+                       !reachable(grid,start,at)) continue;
+                    best=score;
+                    memory.tacticalGoal=at;
+                }
+                if(j==1 && memory.tacticalGoal==direct && aheadX>=0 && aheadX<Width && aheadY>=0 && aheadY<Height) {
+                    int at=cell(aheadX,aheadY);
+                    if(reachable(grid,start,at)) memory.tacticalGoal=at;
+                }
+            }
+        }
+        return start==memory.tacticalGoal?direct:memory.tacticalGoal;
+    }
     int updateGoal(int j,int target,bool forced,const std::array<int32_t,Cells>& grid) {
         auto& enemy=view.actors[j+2];
         const auto& player=view.actors[target];
@@ -421,6 +495,13 @@ struct Game {
             memory=Awareness{};
             memory.target=target;
             goal=-1;
+        }
+        if(config.persistentChase) {
+            goal=persistentGoal(j,start,player,grid);
+            if(memory.yieldGoal>=0 && tickNumber<memory.yieldUntil && open(grid[memory.yieldGoal]) &&
+               (start!=memory.yieldGoal || distance(enemy,start)>.02f)) return memory.yieldGoal;
+            memory.yieldGoal=-1;
+            return goal;
         }
         float separation=std::hypot(player.x-enemy.x,player.y-enemy.y);
         bool observed=separation<=(memory.mode==Chase?config.retainRange:config.detectRange) &&
@@ -486,6 +567,19 @@ struct Game {
         return goal;
     }
     std::array<int,4> prediction{-1,-1,-1,-1}, lastDirect{-1,-1,-1,-1}, lastPredictionMap{};
+    bool commitRoute(const Result& result,int start) {
+        int j=result.actor;
+        if(result.mapVersion!=view.mapVersion || result.goal!=goals[j] || result.tick!=tickNumber ||
+           result.goalVersion!=goalVersion[j] || cell(view.actors[j+2].x,view.actors[j+2].y)!=start)
+            return false;
+        lastGoal[j]=result.goal;
+        lastGoalVersion[j]=result.goalVersion;
+        lastMap[j]=result.mapVersion;
+        lastStart[j]=start;
+        view.pathCounts[j]=int(result.route.size());
+        std::copy(result.route.begin(),result.route.end(),view.paths+j*Cells);
+        return true;
+    }
     void tick() {
         ++tickNumber;
         struct Motion { float facingX,facingY,x,y; };
@@ -497,7 +591,7 @@ struct Game {
             if(view.phase< Search || view.phase>=Win) return;
             elapsed=float(double(tickNumber)/TickRate);
             view.remaining=std::max(0.f,config.time-elapsed);
-            if(view.remaining<=0) { view.phase=Lose; return; }
+            if(view.remaining<=0) { view.phase=Lose; searches={}; return; }
             commands=inputs;
             std::copy_n(view.actors,2,previous.begin());
             for(auto& input:inputs) input.pressed=0;
@@ -520,13 +614,21 @@ struct Game {
                 barrierStock.refill();
                 refill+=config.restock;
             }
-            for(int at=0;at<Cells;++at) if(view.tiles[at]==Barrier && elapsed>=expiry[at]) {
-                view.tiles[at]=Floor;
-                ++view.mapVersion;
-            }
+            for(int at=0;at<Cells;++at)
+                if(view.tiles[at]==Barrier && elapsed>=expiry[at]) removeBarrier(at);
+            std::array<int,2> instant{-1,-1};
+            std::array<bool,2> builds{};
             for(int i=0;i<2;++i) {
                 auto& actor=view.actors[i];
-                if(actor.escaped || view.operatorId==i) continue;
+                auto& search=searches[i];
+                if(actor.escaped || view.operatorId==i) { search={}; continue; }
+                if(!(commands[i].held & Use) || (search.tile>=0 &&
+                   (view.tiles[search.tile]!=Furniture || !canUse(actor,search.tile)))) search={};
+                int target=(commands[i].pressed & Use)?interactionTarget(actor):-1;
+                if(search.tile<0 && target>=0 && view.tiles[target]==Furniture && (commands[i].held & Use))
+                    search.tile=target;
+                if(search.tile>=0) { ++search.ticks; continue; }
+                if(target>=0 && view.tiles[target]!=Furniture) instant[i]=target;
                 auto [dx,dy,x,y]=motions[i];
                 if(dx!=0 || dy!=0) {
                     actor.fx=dx;
@@ -549,8 +651,14 @@ struct Game {
                     actor.hp=std::min(config.hp,actor.hp+config.heal);
                     event(Healed,i,actor.hp);
                 }
-                if(commands[i].pressed & Build) build(i);
-                if(commands[i].pressed & Use) interact(i);
+                builds[i]=(commands[i].pressed & Build)!=0;
+            }
+            for(int i=0;i<2;++i) {
+                int target=instant[i];
+                if(target>=0 && !view.actors[i].escaped && canUse(view.actors[i],target)) interact(i,target);
+            }
+            for(int i=0;i<2;++i) {
+                if(builds[i] && view.operatorId!=i) build(i);
             }
             if(view.actors[0].escaped && view.actors[1].escaped) { view.phase=Win; return; }
             if(view.phase==Power && (commands[view.operatorId].held & Use)) {
@@ -564,7 +672,7 @@ struct Game {
                     event(Powered,-1);
                 }
             }
-            if(tickNumber<=ticksFor(config.graceTime)) return;
+            if(tickNumber<=ticksFor(config.graceTime)) { finishSearches(); return; }
             std::copy_n(view.tiles,Cells,grid.begin());
             if(view.phase!=Escape) grid[Door]=Wall;
             version=view.mapVersion;
@@ -623,16 +731,7 @@ struct Game {
         std::lock_guard lock(state);
         while(!completed.empty()) {
             auto& result=completed.front();
-            int j=result.actor;
-            if(result.mapVersion==view.mapVersion && result.goal==goals[j] && result.tick==tickNumber &&
-               result.goalVersion==goalVersion[j] && cell(view.actors[j+2].x,view.actors[j+2].y)==starts[j]) {
-                lastGoal[j]=result.goal;
-                lastGoalVersion[j]=result.goalVersion;
-                lastMap[j]=result.mapVersion;
-                lastStart[j]=starts[j];
-                view.pathCounts[j]=int(result.route.size());
-                std::copy(result.route.begin(),result.route.end(),view.paths+j*Cells);
-            }
+            commitRoute(result,starts[result.actor]);
             completed.pop();
         }
         std::array<int,4> order{0,1,2,3};
@@ -657,6 +756,7 @@ struct Game {
                     cooldown[j+2]=tickNumber+ticksFor(config.biteDelay);
                     auto& player=view.actors[victim];
                     player.hp=std::max(0,player.hp-config.bite);
+                    searches[victim]={};
                     event(Hit,victim,player.hp);
                     if(player.hp==0) { view.phase=Lose; break; }
                 }
@@ -675,7 +775,8 @@ struct Game {
             if(length>0) {
                 float speed=config.patrolSpeed;
                 if(memory.mode==Chase)
-                    speed=view.phase==Power?config.powerChaseSpeed:config.zombieSpeed;
+                    speed=(view.phase==Power || view.actors[0].escaped || view.actors[1].escaped)
+                        ? config.powerChaseSpeed : config.zombieSpeed;
                 float ratio=std::min(1.f,speed*Step/length);
                 float x=enemy.x, y=enemy.y;
                 move(enemy,dx*ratio,dy*ratio);
@@ -718,6 +819,7 @@ struct Game {
                 }
             }
         }
+        finishSearches();
     }
     std::array<int,4> lastMap{}, lastStart{};
 };
@@ -738,7 +840,7 @@ bool valid(const GameConfig& c) {
            c.heal>=0 && c.heal<=100000 && c.ammo>=0 && c.ammo<=100000 && c.clip>0 && c.clip<=1000 &&
            c.barriers>=0 && c.barriers<=1000 && c.healCount>=0 && c.healCount<=25 &&
            c.ammoStock>=0 && c.ammoStock<=1024 && c.barrierStock>=0 && c.barrierStock<=1024 &&
-           c.fuses>0 && c.fuses<=15 && (c.parallel==0 || c.parallel==1);
+           (c.persistentChase==0 || c.persistentChase==1) && c.fuses>0 && c.fuses<=15 && (c.parallel==0 || c.parallel==1);
 }
 }
 
@@ -746,9 +848,10 @@ int InitializeGame(const GameConfig* config,int bytes) {
     constexpr int legacySize=offsetof(GameConfig,patrolSpeed);
     GameConfig settings;
     if(config) {
-        if(bytes!=sizeof(GameConfig) && bytes!=legacySize) return 0;
+        if(bytes!=sizeof(GameConfig) && bytes!=legacySize && bytes!=offsetof(GameConfig,persistentChase)) return 0;
         std::memcpy(&settings,config,bytes);
         if(bytes==legacySize) settings.patrolSpeed=settings.zombieSpeed*.5f;
+        if(bytes!=sizeof(GameConfig)) settings.persistentChase=0;
         if(!valid(settings)) return 0;
     }
     try {
@@ -791,12 +894,22 @@ int UpdateGame(float elapsed) {
 }
 int GetGameSnapshot(Snapshot* output,int bytes) {
     std::lock_guard lock(lifecycle);
-    if(!game || !output || bytes!=sizeof(Snapshot)) return 0;
+    if(!game || !output || (bytes!=sizeof(Snapshot) && bytes!=offsetof(Snapshot,interactTiles))) return 0;
     std::lock_guard state(game->state);
-    *output=game->view;
-    output->ammoStock=game->ammoStock.count;
-    output->barrierStock=game->barrierStock.count;
-    output->workers=game->workers.live.load();
+    auto snapshot=game->view;
+    snapshot.ammoStock=game->ammoStock.count;
+    snapshot.barrierStock=game->barrierStock.count;
+    snapshot.workers=game->workers.live.load();
+    snapshot.fusesMounted=game->mounted;
+    if(bytes==sizeof(Snapshot) && snapshot.phase>=Search && snapshot.phase<Win) {
+        for(int i=0;i<2;++i) {
+            const auto& search=game->searches[i];
+            snapshot.interactTiles[i]=search.tile>=0?search.tile:game->interactionTarget(snapshot.actors[i]);
+            snapshot.generatorNearby[i]=game->nearGenerator(i);
+            snapshot.searchProgress[i]=float(search.ticks)/TickRate;
+        }
+    }
+    std::memcpy(output,&snapshot,bytes);
     return 1;
 }
 int PollGameEvents(GameEvent* output,int capacity) {

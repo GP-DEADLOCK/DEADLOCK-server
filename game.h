@@ -13,17 +13,18 @@ enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, S
 enum Phase : int32_t { Ready, Search, Gather, Power, Escape, Win, Lose };
 enum Ai : int32_t { Chase, Attack, Blocked, Stun, Patrol, Searching, Idle = Patrol };
 enum Action : int32_t { Shoot = 1, Use = 2, Recover = 4, Build = 8 };
-enum EventType : int32_t { Found = 1, Empty, Powered, Shot, Hit, Healed, Resupply, Escaped, Placed, Stunned, Mounted };
+enum EventType : int32_t { Found = 1, Empty, Powered, Shot, Hit, Healed, Resupply, Escaped, Placed, Stunned, Mounted, RecoveredBarrier };
 
 struct GameConfig {
     float time = 240, powerTime = 30, speed = 4, fireDelay = .5f, range = 6,
-          zombieSpeed = 2.1f, biteDelay = 1.5f, stunTime = 10, barrierTime = 15,
+          zombieSpeed = 2.8f, biteDelay = 1.5f, stunTime = 10, barrierTime = 15,
           restock = 20, targetPeriod = .5f, biteRange = 1.05f, useRange = 1.45f, graceTime = 5;
     int32_t hp = 100, damage = 25, ammo = 8, barriers = 2, heal = 30,
             healCount = 4, zombieHp = 100, bite = 10, ammoStock = 3,
             clip = 8, barrierStock = 4, fuses = 4, parallel = 1;
-    float patrolSpeed = 1.2f, powerChaseSpeed = 2.4f, detectRange = 8,
+    float patrolSpeed = 1.2f, powerChaseSpeed = 3.2f, detectRange = 8,
           retainRange = 12, sightMemory = 4, searchTime = 6;
+    int32_t persistentChase = 1;
 };
 struct Input { int32_t x, y, held, pressed; };
 struct Actor {
@@ -36,10 +37,12 @@ struct Snapshot {
     Actor actors[6];
     // The last slot of each path stores goal + 1 (zero when inactive).
     int32_t tiles[Cells], pathCounts[4], paths[4 * Cells], appearance[Cells];
+    int32_t interactTiles[2], generatorNearby[2], fusesMounted;
+    float searchProgress[2];
 };
 struct GameEvent { int32_t kind, actor, value; };
-static_assert(sizeof(GameConfig) == 132 && sizeof(Input) == 16 && sizeof(Actor) == 44);
-static_assert(sizeof(Snapshot) == 41796 && sizeof(GameEvent) == 12);
+static_assert(sizeof(GameConfig) == 136 && sizeof(Input) == 16 && sizeof(Actor) == 44);
+static_assert(sizeof(Snapshot) == 41824 && sizeof(GameEvent) == 12);
 
 API int InitializeGame(const GameConfig* config, int bytes);
 API int StartGame(uint32_t seed);
