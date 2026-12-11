@@ -1,7 +1,7 @@
 scenario,measurement,value,unit
 default,grace,5,seconds
-default,zombie_a_distance_in_one_second,1.6,tiles
-default,max_zombie_a_step,0.0266666,tiles
+default,zombie_a_distance_in_one_second,0.799999,tiles
+default,max_zombie_a_step,0.0133333,tiles
 attack,zombie_bite_interval,90,ticks
 choke_7_10,unblocked,3,edges
 choke_7_10,blocked,15,edges

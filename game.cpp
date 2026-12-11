@@ -22,7 +22,8 @@ uint64_t ticksFor(float seconds) { return uint64_t(std::ceil(double(seconds)*Tic
 int cell(float x, float y) { return int(x) + Width * int(y); }
 bool open(int tile) { return tile == Floor || tile == Heal || tile == Exit; }
 
-std::vector<int> path(const int32_t* map, int w, int h, int start, int goal) {
+std::vector<int> path(const int32_t* map, int w, int h, int start, int goal,
+                      const int* penalty = nullptr) {
     if (start == goal) return {};
     const int size = w*h;
     std::vector<int> cost(size, std::numeric_limits<int>::max()), parent(size, -1);
@@ -48,10 +49,11 @@ std::vector<int> path(const int32_t* map, int w, int h, int start, int goal) {
             int x = at%w+dx, y = at/w+dy;
             if (x < 0 || x >= w || y < 0 || y >= h) continue;
             int next = y*w+x;
-            if (!open(map[next]) || distance+1 >= cost[next]) continue;
+            int nextCost = distance + 1 + (penalty ? penalty[next] : 0);
+            if (!open(map[next]) || nextCost >= cost[next]) continue;
             parent[next] = at;
-            cost[next] = distance+1;
-            heap.push({distance+1+heuristic(next),distance+1,next});
+            cost[next] = nextCost;
+            heap.push({nextCost + heuristic(next), nextCost, next});
         }
     }
     return {};
@@ -147,7 +149,15 @@ struct Game {
     std::array<uint64_t,6> cooldown{}, stunned{};
     std::array<int,4> goals{}, lastGoal{};
     std::array<uint64_t,4> goalVersion{}, lastGoalVersion{};
-    float elapsed=0, accumulator=0, positionRefresh=0, refill=0;
+    struct Awareness {
+        int mode = Patrol, observed = -1, patrolIndex = 0, target = -1, yieldGoal = -1;
+        float seenX = 0, seenY = 0, headingX = 0, headingY = 0;
+        uint64_t seenUntil = 0, searchUntil = 0, changeGoal = 0, motionRetry = 0, yieldUntil = 0;
+        unsigned wait = 0;
+    };
+    std::array<Awareness,4> awareness{};
+    std::mt19937 patrolRandom;
+    float elapsed=0, accumulator=0, refill=0;
     uint64_t chargeTicks=0;
     bool mounted=false;
     uint64_t mountedTick=0;
@@ -173,6 +183,7 @@ struct Game {
         auto furniture=laboratory::furniture;
         auto recovery=laboratory::recovery;
         std::mt19937 random(seed);
+        patrolRandom.seed(seed ^ 0x9e3779b9u);
         std::shuffle(furniture.begin(),furniture.end(),random);
         for (int i=0;i<config.fuses;++i) hidden[furniture[i]]=true;
         std::shuffle(recovery.begin(),recovery.begin()+4,random);
@@ -356,6 +367,99 @@ struct Game {
         ++view.mapVersion;
         event(Placed,i,at);
     }
+    bool reachable(const std::array<int32_t,Cells>& grid,int from,int to) const {
+        return open(grid[to]) && (from==to || !path(grid.data(),Width,Height,from,to).empty());
+    }
+    int patrolGoal(int j,int start,int around,const std::array<int32_t,Cells>& grid) {
+        auto& memory=awareness[j];
+        if(j==3 && memory.mode==Patrol) {
+            constexpr std::array waypoints{laboratory::at(42,13),laboratory::at(39,6),
+                laboratory::at(41,22),laboratory::at(42,27),laboratory::at(36,22)};
+            for(unsigned i=0;i<waypoints.size();++i) {
+                int next=waypoints[memory.patrolIndex++ % waypoints.size()];
+                if(next!=start && reachable(grid,start,next)) return next;
+            }
+        }
+        std::uniform_int_distribution<int> offset(-4,4);
+        for(int attempt=0;attempt<20;++attempt) {
+            int x=around%Width+offset(patrolRandom), y=around/Width+offset(patrolRandom);
+            if(x<0 || x>=Width || y<0 || y>=Height) continue;
+            int next=y*Width+x;
+            if(next!=start && reachable(grid,start,next)) return next;
+        }
+        return start;
+    }
+    int updateGoal(int j,int target,bool forced,const std::array<int32_t,Cells>& grid) {
+        auto& enemy=view.actors[j+2];
+        const auto& player=view.actors[target];
+        auto& memory=awareness[j];
+        int start=cell(enemy.x,enemy.y), goal=goals[j];
+        if(memory.target!=target) {
+            memory=Awareness{};
+            memory.target=target;
+            goal=-1;
+        }
+        float separation=std::hypot(player.x-enemy.x,player.y-enemy.y);
+        bool observed=separation<=(memory.mode==Chase?10.f:6.f) &&
+            visible(enemy.x,enemy.y,player.x,player.y);
+        if(observed) {
+            if(memory.observed>=0 && tickNumber<=memory.seenUntil) {
+                float dx=player.x-memory.seenX, dy=player.y-memory.seenY;
+                float length=std::hypot(dx,dy);
+                if(length>.001f) { memory.headingX=dx/length; memory.headingY=dy/length; }
+            } else { memory.headingX=0; memory.headingY=0; }
+            memory.seenX=player.x;
+            memory.seenY=player.y;
+            memory.observed=cell(player.x,player.y);
+            memory.seenUntil=tickNumber+ticksFor(3);
+        }
+        int modeBefore=memory.mode;
+        if(forced || observed || (memory.mode==Chase && memory.observed>=0 && tickNumber<=memory.seenUntil)) {
+            memory.mode=Chase;
+            int direct=(forced || observed)?cell(player.x,player.y):memory.observed;
+            goal=direct;
+            bool extrapolate=(j==1 && observed) ||
+                (!forced && !observed && start==direct);
+            if(extrapolate && memory.observed>=0 && tickNumber<=memory.seenUntil) {
+                if(tickNumber>=memory.changeGoal || modeBefore!=Chase || goal!=lastDirect[j] ||
+                   lastPredictionMap[j]!=view.mapVersion) {
+                    prediction[j]=-1;
+                    for(int lead:{3,2}) {
+                        int x=int(std::floor(memory.seenX+memory.headingX*lead));
+                        int y=int(std::floor(memory.seenY+memory.headingY*lead));
+                        if(x<0 || x>=Width || y<0 || y>=Height) continue;
+                        int ahead=y*Width+x;
+                        if(ahead!=direct && reachable(grid,start,ahead)) { prediction[j]=ahead; break; }
+                    }
+                    lastDirect[j]=direct;
+                    lastPredictionMap[j]=view.mapVersion;
+                    memory.changeGoal=tickNumber+ticksFor(config.targetPeriod);
+                }
+                if(prediction[j]>=0) goal=prediction[j];
+            }
+        } else {
+            if(memory.mode==Chase && memory.observed>=0) {
+                memory.mode=Searching;
+                memory.searchUntil=tickNumber+ticksFor(5);
+            }
+            if(memory.mode!=Searching || tickNumber>=memory.searchUntil) memory.mode=Patrol;
+            bool fixedPatrol=j==3 && memory.mode==Patrol;
+            bool atGoal=start==goal && distance(enemy,start)<.02f;
+            if(goal<0 || modeBefore!=memory.mode || !open(grid[goal]) ||
+               (tickNumber>=memory.changeGoal && (!fixedPatrol || atGoal)) ||
+               (fixedPatrol && lastMap[j]!=view.mapVersion && !reachable(grid,start,goal))) {
+                int around=memory.mode==Searching?memory.observed:start;
+                goal=patrolGoal(j,start,around,grid);
+                memory.changeGoal=tickNumber+std::uniform_int_distribution<int>(2*TickRate,4*TickRate)(patrolRandom);
+            }
+        }
+        if(memory.yieldGoal>=0 && tickNumber<memory.yieldUntil && open(grid[memory.yieldGoal])) {
+            if(start!=memory.yieldGoal || distance(enemy,start)>.02f) return memory.yieldGoal;
+        }
+        memory.yieldGoal=-1;
+        return goal;
+    }
+    std::array<int,4> prediction{-1,-1,-1,-1}, lastDirect{-1,-1,-1,-1}, lastPredictionMap{};
     void tick() {
         ++tickNumber;
         struct Motion { float facingX,facingY,x,y; };
@@ -380,6 +484,7 @@ struct Game {
         },config.parallel!=0);
         std::array<int32_t,Cells> grid;
         std::array<int,4> starts{}, destinations{};
+        std::array<std::array<int,Cells>,4> penalties{};
         unsigned active=0;
         int version;
         {
@@ -393,7 +498,6 @@ struct Game {
                 view.tiles[at]=Floor;
                 ++view.mapVersion;
             }
-            const int phaseAtStart=view.phase;
             for(int i=0;i<2;++i) {
                 auto& actor=view.actors[i];
                 if(actor.escaped || view.operatorId==i) continue;
@@ -435,34 +539,48 @@ struct Game {
                 }
             }
             if(tickNumber<=ticksFor(config.graceTime)) return;
-            bool refresh=elapsed>=positionRefresh || phaseAtStart!=view.phase;
-            if(refresh) positionRefresh=elapsed+config.targetPeriod;
             std::copy_n(view.tiles,Cells,grid.begin());
             if(view.phase!=Escape) grid[Door]=Wall;
             version=view.mapVersion;
+            bool forced=view.phase==Power || view.actors[0].escaped || view.actors[1].escaped;
             for(int j=0;j<4;++j) {
                 auto& enemy=view.actors[j+2];
                 int target=view.phase==Power?1-view.operatorId:j/2;
                 if(view.actors[target].escaped) target=1-target;
-                if(refresh || enemy.target!=target || goals[j]<0) {
-                    int next=cell(view.actors[target].x,view.actors[target].y);
-                    if(next!=goals[j] || enemy.target!=target || phaseAtStart!=view.phase) ++goalVersion[j];
-                    goals[j]=next;
-                }
                 enemy.target=target;
-                if(enemy.ai==Idle) enemy.ai=Chase;
-                if(enemy.ai==Stun && tickNumber<stunned[j+2]) continue;
-                if(enemy.ai==Stun) { enemy.hp=config.zombieHp; enemy.ai=Chase; }
-                starts[j]=cell(enemy.x,enemy.y);
-                destinations[j]=goals[j];
-                if(lastGoal[j]!=goals[j] || lastGoalVersion[j]!=goalVersion[j] || lastMap[j]!=version || lastStart[j]!=starts[j]) {
-                    active |= 1u<<(j+2);
+                if(enemy.ai==Stun && tickNumber<stunned[j+2]) {
+                    view.paths[(j+1)*Cells-1]=0;
+                    continue;
                 }
+                if(enemy.ai==Stun) {
+                    enemy.hp=config.zombieHp;
+                    enemy.ai=Patrol;
+                    awareness[j]=Awareness{};
+                }
+                starts[j]=cell(enemy.x,enemy.y);
+                destinations[j]=updateGoal(j,target,forced,grid);
+                if(goals[j]!=destinations[j]) ++goalVersion[j];
+                goals[j]=destinations[j];
+                view.paths[(j+1)*Cells-1]=goals[j]+1;
+                for(int other=0;other<4;++other) {
+                    if(other==j) continue;
+                    const auto& actor=view.actors[other+2];
+                    penalties[j][cell(actor.x,actor.y)]+=j==2?10:4;
+                    for(int k=0;k<std::min(7,view.pathCounts[other]);++k)
+                        penalties[j][view.paths[other*Cells+k]]+=j==2?5:1;
+                }
+                auto& memory=awareness[j];
+                bool congestionRetry=memory.wait>=20 && tickNumber>=memory.motionRetry;
+                if(congestionRetry) memory.motionRetry=tickNumber+15;
+                if(lastGoal[j]!=goals[j] || lastGoalVersion[j]!=goalVersion[j] || lastMap[j]!=version ||
+                   lastStart[j]!=starts[j] || congestionRetry) active |= 1u<<(j+2);
             }
         }
+        const auto& costs=penalties;
+        const auto& walkable=grid;
         workers.run(2,6,[&](int i) {
             int j=i-2;
-            auto route=path(grid.data(),Width,Height,starts[j],destinations[j]);
+            auto route=path(walkable.data(),Width,Height,starts[j],destinations[j],costs[j].data());
             std::lock_guard lock(resultsMutex);
             results.push({j,destinations[j],version,tickNumber,goalVersion[j],std::move(route)});
         },config.parallel!=0,active);
@@ -476,7 +594,7 @@ struct Game {
             auto& result=completed.front();
             int j=result.actor;
             if(result.mapVersion==view.mapVersion && result.goal==goals[j] && result.tick==tickNumber &&
-               result.goalVersion==goalVersion[j]) {
+               result.goalVersion==goalVersion[j] && cell(view.actors[j+2].x,view.actors[j+2].y)==starts[j]) {
                 lastGoal[j]=result.goal;
                 lastGoalVersion[j]=result.goalVersion;
                 lastMap[j]=result.mapVersion;
@@ -486,9 +604,15 @@ struct Game {
             }
             completed.pop();
         }
-        for(int j=0;j<4;++j) {
+        std::array<int,4> order{0,1,2,3};
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b) {
+            if(awareness[a].wait!=awareness[b].wait) return awareness[a].wait>awareness[b].wait;
+            return (a+tickNumber/TickRate)%4 < (b+tickNumber/TickRate)%4;
+        });
+        for(int j:order) {
             auto& enemy=view.actors[j+2];
             if(enemy.ai==Stun) continue;
+            auto& memory=awareness[j];
             int victim=-1;
             for(int i=0;i<2;++i) {
                 auto& candidate=view.actors[i];
@@ -496,6 +620,7 @@ struct Game {
                     visible(enemy.x,enemy.y,candidate.x,candidate.y)) { victim=i; break; }
             }
             if(victim>=0) {
+                memory.wait=0;
                 enemy.ai=Attack;
                 if(cooldown[j+2]<=tickNumber) {
                     cooldown[j+2]=tickNumber+ticksFor(config.biteDelay);
@@ -508,7 +633,7 @@ struct Game {
             }
             int count=view.pathCounts[j];
             if(count==0 && starts[j]!=goals[j]) { enemy.ai=Blocked; continue; }
-            enemy.ai=Chase;
+            enemy.ai=memory.yieldGoal>=0 ? Blocked : memory.mode;
             // Center along the orthogonal axis before turning through a doorway.
             int current=cell(enemy.x,enemy.y);
             int next=count?view.paths[j*Cells]:goals[j];
@@ -517,8 +642,47 @@ struct Game {
             if(next/Width!=current/Width && std::abs(dx)>.001f) dy=0;
             float length=std::hypot(dx,dy);
             if(length>0) {
-                float ratio=std::min(1.f,config.zombieSpeed*Step/length);
+                float speed=memory.mode==Chase?config.zombieSpeed:config.zombieSpeed*.5f;
+                float ratio=std::min(1.f,speed*Step/length);
+                float x=enemy.x, y=enemy.y;
                 move(enemy,dx*ratio,dy*ratio);
+                if(enemy.x!=x || enemy.y!=y) { memory.wait=0; continue; }
+                if(++memory.wait>=20) enemy.ai=Blocked;
+                // In a head-on conflict, one zombie backs up toward a junction.
+                if(memory.wait<30 || memory.yieldGoal>=0) continue;
+                for(int other=0;other<4;++other) {
+                    if(other==j || view.pathCounts[other]==0) continue;
+                    const auto& peer=view.actors[other+2];
+                    if(std::hypot(peer.x-x,peer.y-y)>.9f) continue;
+                    int peerNext=view.paths[other*Cells];
+                    if(peerNext!=current && peerNext!=next) continue;
+                    if(j<other && awareness[other].yieldGoal<0) continue;
+                    if(awareness[other].yieldGoal>=0) continue;
+                    // Find the nearest fork on this side of the contested step.
+                    auto retreatGrid=grid;
+                    if(next!=current) retreatGrid[next]=Wall;
+                    int bestLength=Cells;
+                    for(int col=std::max(1,current%Width-4);col<=std::min(Width-2,current%Width+4);++col)
+                    for(int row=std::max(1,current/Width-4);row<=std::min(Height-2,current/Width+4);++row) {
+                        int at=row*Width+col;
+                        if(!open(retreatGrid[at]) || at==current) continue;
+                        int exits=0;
+                        for(int offset:{-1,1,-Width,Width}) exits+=open(retreatGrid[at+offset]);
+                        if(exits<3) continue;
+                        auto retreat=path(retreatGrid.data(),Width,Height,current,at);
+                        if(retreat.empty() || int(retreat.size())+1>=bestLength) continue;
+                        for(int offset:{-1,1,-Width,Width}) {
+                            int siding=at+offset;
+                            if(!open(retreatGrid[siding]) || siding==current ||
+                               (retreat.size()>1 && siding==retreat[retreat.size()-2])) continue;
+                            memory.yieldGoal=siding;
+                            bestLength=int(retreat.size())+1;
+                            break;
+                        }
+                    }
+                    if(memory.yieldGoal>=0) memory.yieldUntil=tickNumber+ticksFor(6);
+                    break;
+                }
             }
         }
     }

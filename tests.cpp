@@ -125,7 +125,7 @@ void verifyLayout() {
         check(narrow,"one-tile choke");
     }
     check(accessible(laboratory::generator-1)&&accessible(laboratory::exit),"generator and exit route");
-    check(a.tiles[laboratory::at(23,17)]==Wall,"central partition");
+    check(a.tiles[laboratory::at(23,17)]!=Wall && a.tiles[laboratory::at(20,15)]==Wall, "central bypass and cover");
     std::ofstream map("lab48-map.txt");
     check(bool(map),"map report");
     for(int y=0;y<Height;++y) {
@@ -254,7 +254,7 @@ void balanceAndDetour() {
         maxStep=std::max(maxStep,step);
         previous=current;
     }
-    check(std::abs(traveled-1.6f)<.002f && maxStep<=1.6f/TickRate+.00001f,"measured zombie velocity");
+    check(std::abs(traveled-0.8f)<.002f && maxStep<=.8f/TickRate+.00001f,"measured zombie velocity");
     csv<<"default,grace,5,seconds\n"
        <<"default,zombie_a_distance_in_one_second,"<<traveled<<",tiles\n"
        <<"default,max_zombie_a_step,"<<maxStep<<",tiles\n";
@@ -276,14 +276,18 @@ void balanceAndDetour() {
     csv<<"attack,zombie_bite_interval,90,ticks\n";
     ShutdownGame();
 
-    config.graceTime=0;
+    config.graceTime=20;
     config.zombieSpeed=.001f;
     config.targetPeriod=.01f;
     config.barrierTime=1;
     check(InitializeGame(&config,sizeof config) && StartGame(42),"live detour start");
     goTo(0,at(7,11));
     input(0,0,-1); tick();
+    input(0,0,0);
+    int approachTicks=int(std::lround((config.time-snapshot().remaining)*TickRate));
+    tick(20*TickRate-approachTicks+1);
     auto before=snapshot();
+    check(before.actors[2].ai==Chase,"visible player within six tiles acquires Chase");
     input(0,0,0,0,Build); tick();
     auto blocked=snapshot();
     int choke=at(7,10);
@@ -322,6 +326,87 @@ void balanceAndDetour() {
     std::cout<<"Measured zombie A: "<<traveled<<" tiles/s; choke (7,10): "<<before.pathCounts[0]
              <<" -> "<<blocked.pathCounts[0]<<" -> "<<reopened.pathCounts[0]<<" edges\n";
     ShutdownGame();
+}
+void verifyAwareness() {
+    using laboratory::at;
+    GameConfig config;
+    config.graceTime=20;
+    config.zombieSpeed=.001f;
+    config.biteDelay=100;
+    config.barrierTime=20;
+    auto releaseGrace=[&] {
+        int used=int(std::lround((config.time-snapshot().remaining)*TickRate));
+        tick(20*TickRate-used+1);
+    };
+    auto goal=[](const Snapshot& state,int zombie) {
+        return state.paths[(zombie+1)*Cells-1]-1;
+    };
+
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"range scenario start");
+    goTo(0,at(13,8));
+    moveTo(0,0,13.7f);
+    releaseGrace();
+    check(snapshot().actors[2].ai==Patrol,"visible beyond six tiles remains in Patrol");
+    moveTo(0,0,12.5f);
+    check(snapshot().actors[2].ai==Chase,"crossing six-tile threshold acquires Chase");
+    moveTo(0,0,13.7f);
+    check(snapshot().actors[2].ai==Chase,"already observed target retained beyond six tiles");
+    ShutdownGame();
+
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"wall scenario start");
+    goTo(0,at(8,12));
+    releaseGrace();
+    check(snapshot().actors[2].ai==Patrol,"wall occludes player inside six tiles");
+    ShutdownGame();
+
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"memory scenario start");
+    goTo(0,at(7,11));
+    input(0,0,-1); tick();
+    input(0,0,0);
+    releaseGrace();
+    check(goal(snapshot(),0)==at(7,11),"Chaser aims at observed tile");
+    input(0,0,0,0,Build); tick();
+    goTo(0,at(7,14));
+    check(snapshot().actors[2].ai==Chase && goal(snapshot(),0)==at(7,11),
+          "occluded player movement does not leak into the pursuit goal");
+    tick(3*TickRate);
+    check(snapshot().actors[2].ai==Searching,"loss grace transitions to Search");
+    tick(5*TickRate);
+    check(snapshot().actors[2].ai==Patrol,"Search expires to Patrol");
+    ShutdownGame();
+
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"interception scenario start");
+    goTo(0,at(21,6));
+    releaseGrace();
+    moveTo(0,0,22.5f);
+    tick(TickRate);
+    auto intercept=snapshot();
+    check(intercept.actors[3].ai==Chase && goal(intercept,1)==at(25,6),
+          "Interceptor targets reachable tiles ahead of the last observed heading");
+    ShutdownGame();
+
+    config.zombieSpeed=1.6f;
+    config.graceTime=10;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"congestion scenario start");
+    goTo(0,at(19,8));
+    int used=int(std::lround((config.time-snapshot().remaining)*TickRate));
+    tick(10*TickRate-used+1);
+    check(snapshot().actors[3].ai==Chase,"doorway approach acquires target");
+    moveTo(0,1,13.5f);
+    bool crossed=false;
+    for(int frame=0;frame<8*TickRate;++frame) {
+        tick();
+        auto state=snapshot();
+        crossed |= state.actors[3].y>11.5f;
+        for(int i=2;i<6;++i)
+            for(int j=i+1;j<6;++j) {
+                auto &a=state.actors[i], &b=state.actors[j];
+                check(std::hypot(a.x-b.x,a.y-b.y)>=.459f,"zombie collision separation");
+            }
+    }
+    check(crossed,"zombie progresses through one-tile doorway");
+    ShutdownGame();
+    std::cout<<"PASS zombie perception, memory, interception and doorway movement\n";
 }
 void benchmark() {
     using Clock=std::chrono::steady_clock;
@@ -443,7 +528,7 @@ int main() try {
     contention(); std::cout<<"PASS shared fuse, stock and barrier, expiry and timeout\n";
     verifyLayout(); std::cout<<"PASS 48x36 layout and hidden state\n";
     auto layout=play(0,42); check(layout==play(1,42),"fixed seed replay"); check(layout!=play(1,123),"changed seed changes hidden sites");
-    balanceAndDetour(); benchmark(); std::cout<<"PASS lab48 validation and benchmarks\n";
+    balanceAndDetour(); verifyAwareness(); benchmark(); std::cout<<"PASS lab48 validation and benchmarks\n";
 } catch(const std::exception& failure) {
     ShutdownGame();
     std::cerr<<failure.what()<<'\n';

@@ -35,6 +35,11 @@ inline void populate(Snapshot& view) {
     carve(5,12,42,14);
     carve(5,15,6,20);
     carve(41,15,42,20);
+    carve(7,17,40,18);
+    carve(23,15,24,16);
+    carve(23,19,24,20);
+    carve(14,15,15,16);
+    carve(32,19,33,20);
     carve(5,21,42,23);
     carve(21,23,26,34);
     carve(2,25,14,33,4);

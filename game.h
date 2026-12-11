@@ -11,7 +11,7 @@
 constexpr int Width = 48, Height = 36, Cells = Width * Height, TickRate = 60;
 enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, Supply, Heal, Barrier, Rack };
 enum Phase : int32_t { Ready, Search, Gather, Power, Escape, Win, Lose };
-enum Ai : int32_t { Chase, Attack, Blocked, Stun, Idle };
+enum Ai : int32_t { Chase, Attack, Blocked, Stun, Patrol, Searching, Idle = Patrol };
 enum Action : int32_t { Shoot = 1, Use = 2, Recover = 4, Build = 8 };
 enum EventType : int32_t { Found = 1, Empty, Powered, Shot, Hit, Healed, Resupply, Escaped, Placed, Stunned, Mounted };
 
@@ -32,6 +32,7 @@ struct Snapshot {
     int32_t phase, fuses, required, operatorId, mapVersion, ammoStock, barrierStock, workers, maxHp;
     float remaining, progress;
     Actor actors[6];
+    // The last slot of each path stores goal + 1 (zero when inactive).
     int32_t tiles[Cells], pathCounts[4], paths[4 * Cells], appearance[Cells];
 };
 struct GameEvent { int32_t kind, actor, value; };
