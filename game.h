@@ -9,7 +9,7 @@
 #endif
 
 constexpr int Width = 48, Height = 36, Cells = Width * Height, TickRate = 60;
-enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, Supply, Heal, Barrier, Rack };
+enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, Supply, Heal, Barrier, Rack, Decor };
 enum Phase : int32_t { Ready, Search, Gather, Power, Escape, Win, Lose };
 enum Ai : int32_t { Chase, Attack, Blocked, Stun, Patrol, Searching, Idle = Patrol };
 enum Action : int32_t { Shoot = 1, Use = 2, Recover = 4, Build = 8 };
@@ -17,11 +17,13 @@ enum EventType : int32_t { Found = 1, Empty, Powered, Shot, Hit, Healed, Resuppl
 
 struct GameConfig {
     float time = 240, powerTime = 30, speed = 4, fireDelay = .5f, range = 6,
-          zombieSpeed = 1.6f, biteDelay = 1.5f, stunTime = 10, barrierTime = 15,
+          zombieSpeed = 2.1f, biteDelay = 1.5f, stunTime = 10, barrierTime = 15,
           restock = 20, targetPeriod = .5f, biteRange = 1.05f, useRange = 1.45f, graceTime = 5;
     int32_t hp = 100, damage = 25, ammo = 8, barriers = 2, heal = 30,
             healCount = 4, zombieHp = 100, bite = 10, ammoStock = 3,
             clip = 8, barrierStock = 4, fuses = 4, parallel = 1;
+    float patrolSpeed = 1.2f, powerChaseSpeed = 2.4f, detectRange = 8,
+          retainRange = 12, sightMemory = 4, searchTime = 6;
 };
 struct Input { int32_t x, y, held, pressed; };
 struct Actor {
@@ -36,7 +38,7 @@ struct Snapshot {
     int32_t tiles[Cells], pathCounts[4], paths[4 * Cells], appearance[Cells];
 };
 struct GameEvent { int32_t kind, actor, value; };
-static_assert(sizeof(GameConfig) == 108 && sizeof(Input) == 16 && sizeof(Actor) == 44);
+static_assert(sizeof(GameConfig) == 132 && sizeof(Input) == 16 && sizeof(Actor) == 44);
 static_assert(sizeof(Snapshot) == 41796 && sizeof(GameEvent) == 12);
 
 API int InitializeGame(const GameConfig* config, int bytes);

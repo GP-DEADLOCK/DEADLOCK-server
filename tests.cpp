@@ -114,6 +114,18 @@ void verifyLayout() {
         check(a.tiles[i]==Furniture && (a.appearance[i]&0xf)!=0,"furniture type and room");
         check(accessible(i-1)||accessible(i+1)||accessible(i-Width)||accessible(i+Width),"furniture accessible");
     }
+    int props[6]{};
+    for(auto [tile,prop]:laboratory::decorations) {
+        check(a.tiles[tile]==(prop==laboratory::Pipe?Wall:Decor) &&
+              a.appearance[tile]>>laboratory::decorShift==prop,"decoration render and collision data");
+        if(prop!=laboratory::Pipe) {
+            ++props[a.appearance[tile]&15];
+            check(!accessible(tile),"solid decoration rejects path destination");
+        }
+    }
+    check(props[1]==5 && props[2]==5 && props[3]==5 && props[4]==4 && props[5]==4,"room decoration counts");
+    for(int i=0;i<Cells;++i)
+        if(a.tiles[i]==Floor || a.tiles[i]==Heal) check(accessible(i),"no isolated floor or recovery tile");
     for(const auto& actor:a.actors) {
         check(actor.x>0 && actor.x<Width && actor.y>0 && actor.y<Height,"valid world coordinates");
         int i=laboratory::at(int(actor.x),int(actor.y));
@@ -125,13 +137,17 @@ void verifyLayout() {
         check(narrow,"one-tile choke");
     }
     check(accessible(laboratory::generator-1)&&accessible(laboratory::exit),"generator and exit route");
+    for(int tile:laboratory::generatorFootprint) {
+        check(a.tiles[tile]==Generator && !accessible(tile),"generator footprint is solid");
+        check(accessible(tile-Width) && accessible(tile+Width),"generator accessible from both sides");
+    }
     check(a.tiles[laboratory::at(23,17)]!=Wall && a.tiles[laboratory::at(20,15)]==Wall, "central bypass and cover");
     std::ofstream map("lab48-map.txt");
     check(bool(map),"map report");
     for(int y=0;y<Height;++y) {
         for(int x=0;x<Width;++x) {
             int i=laboratory::at(x,y);
-            char mark=".#F?GEAMHBR"[a.tiles[i]];
+            char mark=".#F?GEAMHBRD"[a.tiles[i]];
             if(a.tiles[i]==Floor && (a.appearance[i]&15)) mark=char('0'+(a.appearance[i]&15));
             if(a.appearance[i]&0x100) mark='+';
             for(unsigned j=0;j<laboratory::spawn.size();++j)
@@ -180,13 +196,14 @@ void contention() {
     RequestStopGame();
     check(!UpdateGame(0),"stop releases current session");
 }
-std::array<bool,15> play(int parallel,uint32_t seed) {
+std::array<bool,15> play(int parallel,uint32_t seed,float* measuredPowerSpeed=nullptr) {
     using laboratory::at;
     GameConfig config;
     config.parallel=parallel;
     config.bite=1;
     config.biteDelay=3500;
     config.zombieSpeed=.02f;
+    config.patrolSpeed=.01f;
     config.powerTime=.25f;
     check(InitializeGame(&config,sizeof config) && StartGame(seed),"start");
     auto s=snapshot();
@@ -207,14 +224,27 @@ std::array<bool,15> play(int parallel,uint32_t seed) {
     }
     check(snapshot().fuses==4 && snapshot().phase==Gather,"four unique fuses");
     check(empty==11 && fuses==4,"four finds and eleven empty searches");
-    goTo(0,at(42,31)); goTo(1,at(43,30));
+    goTo(0,at(42,31)); goTo(1,at(44,30));
     input(0,0,0,Use,Use); input(1,0,0,Use,Use); tick();
     check(snapshot().phase==Gather,"mount fuses");
     input(0,0,0,Use,Use); input(1,0,0,Use,Use); tick();
     s=snapshot();
     check(s.phase==Power && s.operatorId==0 && s.actors[2].target==1,"generator and retarget");
     float x=s.actors[0].x, px=s.actors[1].y, progress=s.progress;
-    input(0,1,0,Shoot,Build); input(1,0,-1); tick(10);
+    input(0,1,0,Shoot,Build); input(1,0,-1);
+    float peakPowerSpeed=0;
+    for(int frame=0;frame<10;++frame) {
+        tick();
+        auto next=snapshot();
+        for(int i=2;i<6;++i) {
+            check(next.actors[i].target==1 && next.actors[i].ai!=Patrol,"all zombies join forced pursuit");
+            peakPowerSpeed=std::max(peakPowerSpeed,TickRate*std::hypot(
+                next.actors[i].x-s.actors[i].x,next.actors[i].y-s.actors[i].y));
+        }
+        s=next;
+    }
+    check(std::abs(peakPowerSpeed-config.powerChaseSpeed)<.002f,"measured power pursuit velocity");
+    if(measuredPowerSpeed) *measuredPowerSpeed=peakPowerSpeed;
     s=snapshot();
     check(s.progress==progress && s.actors[0].x==x && s.actors[0].ammo==8 && s.actors[1].y<px,"operator locked and partner moves");
     input(1,0,0); input(0,0,0,Use); tick(20);
@@ -233,9 +263,12 @@ std::array<bool,15> play(int parallel,uint32_t seed) {
 }
 void balanceAndDetour() {
     using laboratory::at;
-    std::ofstream csv("lab48-validation.csv");
+    std::ofstream csv("lab48-interior-validation.csv");
     check(bool(csv),"validation CSV");
     csv<<"scenario,measurement,value,unit\n";
+    float powerSpeed=0;
+    play(1,42,&powerSpeed);
+    csv<<"power,peak_zombie_speed,"<<powerSpeed<<",tiles_per_second\n";
     GameConfig config;
     check(InitializeGame(&config,sizeof config) && StartGame(42),"default balance start");
     auto initial=snapshot();
@@ -254,13 +287,26 @@ void balanceAndDetour() {
         maxStep=std::max(maxStep,step);
         previous=current;
     }
-    check(std::abs(traveled-0.8f)<.002f && maxStep<=.8f/TickRate+.00001f,"measured zombie velocity");
+    check(std::abs(traveled-config.patrolSpeed)<.002f &&
+          maxStep<=config.patrolSpeed/TickRate+.00001f,"measured zombie patrol velocity");
     csv<<"default,grace,5,seconds\n"
        <<"default,zombie_a_distance_in_one_second,"<<traveled<<",tiles\n"
        <<"default,max_zombie_a_step,"<<maxStep<<",tiles\n";
     ShutdownGame();
 
     config.graceTime=20;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"chase speed start");
+    goTo(0,at(13,8));
+    int elapsed=int(std::lround((config.time-snapshot().remaining)*TickRate));
+    tick(20*TickRate-elapsed);
+    previous=snapshot().actors[2];
+    tick(TickRate);
+    auto chased=snapshot().actors[2];
+    float chaseSpeed=chased.x-previous.x;
+    check(chased.ai==Chase && std::abs(chaseSpeed-config.zombieSpeed)<.002f,"measured zombie chase velocity");
+    csv<<"default,zombie_a_chase_distance_in_one_second,"<<chaseSpeed<<",tiles\n";
+    ShutdownGame();
+
     check(InitializeGame(&config,sizeof config) && StartGame(42),"attack start");
     goTo(0,at(7,9));
     auto s=snapshot();
@@ -278,6 +324,7 @@ void balanceAndDetour() {
 
     config.graceTime=20;
     config.zombieSpeed=.001f;
+    config.patrolSpeed=.001f;
     config.targetPeriod=.01f;
     config.barrierTime=1;
     check(InitializeGame(&config,sizeof config) && StartGame(42),"live detour start");
@@ -332,6 +379,7 @@ void verifyAwareness() {
     GameConfig config;
     config.graceTime=20;
     config.zombieSpeed=.001f;
+    config.patrolSpeed=.001f;
     config.biteDelay=100;
     config.barrierTime=20;
     auto releaseGrace=[&] {
@@ -343,14 +391,14 @@ void verifyAwareness() {
     };
 
     check(InitializeGame(&config,sizeof config) && StartGame(42),"range scenario start");
-    goTo(0,at(13,8));
-    moveTo(0,0,13.7f);
+    goTo(0,at(30,8));
+    moveTo(0,0,30.7f);
     releaseGrace();
-    check(snapshot().actors[2].ai==Patrol,"visible beyond six tiles remains in Patrol");
-    moveTo(0,0,12.5f);
-    check(snapshot().actors[2].ai==Chase,"crossing six-tile threshold acquires Chase");
-    moveTo(0,0,13.7f);
-    check(snapshot().actors[2].ai==Chase,"already observed target retained beyond six tiles");
+    check(snapshot().actors[3].ai==Patrol,"visible beyond eight tiles remains in Patrol");
+    moveTo(0,0,29.5f);
+    check(snapshot().actors[3].ai==Chase,"crossing eight-tile threshold acquires Chase");
+    moveTo(0,0,30.7f);
+    check(snapshot().actors[3].ai==Chase,"already observed target retained beyond eight tiles");
     ShutdownGame();
 
     check(InitializeGame(&config,sizeof config) && StartGame(42),"wall scenario start");
@@ -369,9 +417,9 @@ void verifyAwareness() {
     goTo(0,at(7,14));
     check(snapshot().actors[2].ai==Chase && goal(snapshot(),0)==at(7,11),
           "occluded player movement does not leak into the pursuit goal");
-    tick(3*TickRate);
+    tick(4*TickRate);
     check(snapshot().actors[2].ai==Searching,"loss grace transitions to Search");
-    tick(5*TickRate);
+    tick(6*TickRate);
     check(snapshot().actors[2].ai==Patrol,"Search expires to Patrol");
     ShutdownGame();
 
@@ -410,7 +458,7 @@ void verifyAwareness() {
 }
 void benchmark() {
     using Clock=std::chrono::steady_clock;
-    std::ofstream csv("lab48-benchmarks.csv");
+    std::ofstream csv("lab48-interior-benchmarks.csv");
     check(bool(csv),"open CSV");
     csv<<"experiment,size,mode,workers,iterations,microseconds,checksum\n";
     for(int size:{32,64,128}) for(int dynamic:{0,1}) for(int workers:{1,2,4}) {

@@ -8,6 +8,18 @@ constexpr int at(int x,int y) { return x+y*Width; }
 constexpr std::array spawn{at(22,31),at(25,31)};
 constexpr std::array zombies{at(7,8),at(22,8),at(37,8),at(42,19)};
 constexpr int generator=at(43,31), exit=at(24,35), ammo=at(5,32), supply=at(11,32);
+constexpr std::array generatorFootprint{generator,generator+1};
+constexpr int generatorExtension=0x200, decorShift=12;
+enum Prop { LabBench=1, Chair, Shelf, Medicine, Cabinet, Computer, Desk, Files,
+    Bed, Cart, Controls, Crate, WoodenCrate, Battery, Pipe, Toolbox };
+struct Decoration { int tile; Prop prop; };
+constexpr Decoration decorations[]{
+    {at(3,2),LabBench}, {at(3,3),Chair}, {at(6,2),Shelf}, {at(9,2),Medicine}, {at(12,2),Cabinet},
+    {at(17,2),Computer}, {at(17,3),Chair}, {at(20,2),Desk}, {at(25,2),Files}, {at(29,2),Shelf},
+    {at(34,2),Bed}, {at(36,2),Cart}, {at(39,2),Medicine}, {at(41,2),Controls}, {at(44,2),Chair},
+    {at(3,25),Crate}, {at(4,25),WoodenCrate}, {at(9,25),Cabinet}, {at(13,25),Crate},
+    {at(34,33),Toolbox}, {at(36,33),Battery}, {at(38,33),Controls}, {at(40,33),Cabinet}, {at(46,25),Pipe}
+};
 constexpr std::array furniture{at(4,4),at(9,4),at(11,7), at(18,4),at(24,4),at(28,7),
     at(35,4),at(40,4),at(43,7), at(4,27),at(8,28),at(12,27), at(35,27),at(40,27),at(44,28)};
 constexpr std::array display{3,4,3,1,2,1, 5,6,4, 7,2,7, 8,3,8};
@@ -54,7 +66,12 @@ inline void populate(Snapshot& view) {
         view.appearance[tile]|=display[i]<<4;
     }
     for(int tile:chokes) view.appearance[tile]|=0x100;
-    view.tiles[generator]=Generator;
+    for(auto [tile,prop]:decorations) {
+        if(prop!=Pipe) view.tiles[tile]=Decor;
+        view.appearance[tile]|=prop<<decorShift;
+    }
+    for(int tile:generatorFootprint) view.tiles[tile]=Generator;
+    view.appearance[generator+1]|=generatorExtension;
     view.tiles[exit]=Exit;
     view.tiles[ammo]=Ammo;
     view.tiles[supply]=Supply;
