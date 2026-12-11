@@ -1,0 +1,621 @@
+#include "game.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <random>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+namespace {
+constexpr float Step = 1.f / 60;
+constexpr std::array<int,2> Spawn{13 + 11*Width, 14 + 11*Width};
+constexpr std::array<int,4> DeadSpawn{8 + 7*Width, 17 + 7*Width, 8 + 9*Width, 17 + 9*Width};
+constexpr int Gen = 13 + 13*Width, Door = 24 + 13*Width;
+constexpr int AmmoCell = 2 + 13*Width, SupplyCell = 2 + 11*Width;
+int cell(float x, float y) { return int(x) + Width * int(y); }
+bool open(int tile) { return tile == Floor || tile == Heal || tile == Exit; }
+
+std::vector<int> path(const int32_t* map, int w, int h, int start, int goal) {
+    if (start == goal) return {};
+    const int size = w*h;
+    std::vector<int> cost(size, std::numeric_limits<int>::max()), parent(size, -1);
+    using Node = std::array<int,3>;
+    std::priority_queue<Node,std::vector<Node>,std::greater<Node>> heap;
+    auto heuristic = [&](int i) { return std::abs(i%w-goal%w) + std::abs(i/w-goal/w); };
+    heap.push({heuristic(start),0,start});
+    cost[start] = 0;
+    while (!heap.empty()) {
+        auto [estimate, distance, at] = heap.top();
+        heap.pop();
+        if (distance != cost[at]) continue;
+        if (at == goal) {
+            std::vector<int> result;
+            while (at != start) {
+                result.push_back(at);
+                at = parent[at];
+            }
+            std::reverse(result.begin(),result.end());
+            return result;
+        }
+        for (auto [dx,dy] : {std::pair{1,0}, {-1,0}, {0,1}, {0,-1}}) {
+            int x = at%w+dx, y = at/w+dy;
+            if (x < 0 || x >= w || y < 0 || y >= h) continue;
+            int next = y*w+x;
+            if (!open(map[next]) || distance+1 >= cost[next]) continue;
+            parent[next] = at;
+            cost[next] = distance+1;
+            heap.push({distance+1+heuristic(next),distance+1,next});
+        }
+    }
+    return {};
+}
+
+struct Workers {
+    struct Slot {
+        std::mutex mutex;
+        std::optional<std::function<void()>> job;
+        std::binary_semaphore wake{0};
+        std::jthread thread;
+    };
+    std::array<Slot,6> slots;
+    std::counting_semaphore<6> done{0};
+    std::atomic<bool> stop{false}, failed{false};
+    std::atomic<int> live{0};
+
+    void start() {
+        for (auto& slot : slots) {
+            auto* worker = &slot;
+            worker->thread = std::jthread([this,worker] {
+                ++live;
+                for (;;) {
+                    worker->wake.acquire();
+                    if (stop.load()) break;
+                    std::function<void()> job;
+                    {
+                        std::lock_guard lock(worker->mutex);
+                        job = std::move(*worker->job);
+                        worker->job.reset();
+                    }
+                    try { job(); } catch (...) { failed.store(true); }
+                    done.release();
+                }
+                --live;
+            });
+        }
+        while (live.load() != 6) std::this_thread::yield();
+    }
+    template<class F> void run(int first, int end, F&& task, bool parallel, unsigned mask = ~0u) {
+        if (!parallel) {
+            for (int i=first; i<end; ++i) if (mask & (1u<<i)) task(i);
+            return;
+        }
+        std::array<std::function<void()>,6> prepared;
+        for(int i=first;i<end;++i)
+            if(mask & (1u<<i)) prepared[i]=[&task,i] { task(i); };
+        int count = 0;
+        for (int i=first; i<end; ++i) {
+            if (!(mask & (1u<<i))) continue;
+            auto& slot = slots[i];
+            {
+                std::lock_guard lock(slot.mutex);
+                slot.job.emplace(std::move(prepared[i]));
+            }
+            slot.wake.release();
+            ++count;
+        }
+        while (count-- > 0) done.acquire();
+        if (failed.exchange(false)) throw std::runtime_error("worker calculation failed");
+    }
+    ~Workers() {
+        stop.store(true);
+        for (auto& slot : slots) if (slot.thread.joinable()) slot.wake.release();
+        for (auto& slot : slots) if (slot.thread.joinable()) slot.thread.join();
+    }
+};
+
+struct Stock {
+    int count, maximum;
+    std::counting_semaphore<1024> permits;
+    explicit Stock(int max) : count(max), maximum(max), permits(max) {}
+    bool take() {
+        if (!permits.try_acquire()) return false;
+        --count;
+        return true;
+    }
+    void refill() {
+        if (count >= maximum) return;
+        ++count;
+        permits.release();
+    }
+};
+
+struct Game {
+    GameConfig config;
+    std::mutex state;
+    std::atomic<bool> stopping{false};
+    Snapshot view{};
+    std::array<Input,2> inputs{};
+    std::array<bool,Cells> hidden{};
+    std::array<float,Cells> expiry{};
+    std::array<float,6> cooldown{}, stunned{};
+    std::array<int,4> goals{}, lastGoal{};
+    float elapsed=0, accumulator=0, charge=0, positionRefresh=0, refill=0;
+    bool mounted=false;
+    uint64_t mountedTick=0;
+    std::queue<GameEvent> events;
+    std::mutex resultsMutex;
+    struct Result {
+        int actor, goal, mapVersion;
+        uint64_t tick;
+        std::vector<int> route;
+    };
+    std::queue<Result> results;
+    uint64_t tickNumber=0;
+    Stock ammoStock, barrierStock;
+    Workers workers;
+
+    explicit Game(GameConfig cfg) : config(cfg), ammoStock(cfg.ammoStock), barrierStock(cfg.barrierStock) {
+        view.phase = Ready;
+        view.operatorId = -1;
+        view.maxHp = cfg.hp;
+    }
+    void start(uint32_t seed) {
+        for (int y=0;y<Height;++y) for(int x=0;x<Width;++x)
+            view.tiles[y*Width+x] = x==0 || y==0 || x==Width-1 || y==Height-1 ? Wall : Floor;
+        std::vector<int> furniture, recovery;
+        for (int room=0; room<5; ++room) {
+            int left=1+room*5;
+            for (int y=1;y<=6;++y) view.tiles[y*Width+left+4]=Wall;
+            for (int dx=0;dx<4;++dx) if(dx!=2) view.tiles[6*Width+left+dx]=Wall;
+            for (int i : {left+Width,left+3+2*Width,left+3*Width}) {
+                view.tiles[i]=Furniture;
+                furniture.push_back(i);
+            }
+            recovery.push_back(left+3+4*Width);
+        }
+        for (int x=3;x<23;++x) recovery.push_back(x+12*Width);
+        std::mt19937 random(seed);
+        std::shuffle(furniture.begin(),furniture.end(),random);
+        for (int i=0;i<config.fuses;++i) hidden[furniture[i]]=true;
+        std::shuffle(recovery.begin(),recovery.end(),random);
+        for(int i=0;i<config.healCount;++i) view.tiles[recovery[i]]=Heal;
+        view.tiles[Gen]=Generator;
+        view.tiles[Door]=Exit;
+        view.tiles[AmmoCell]=Ammo;
+        view.tiles[SupplyCell]=Supply;
+        for (int i=0;i<6;++i) {
+            int at=i<2 ? Spawn[i] : DeadSpawn[i-2];
+            view.actors[i]={at%Width+.5f,at/Width+.5f,1,0,i<2?config.hp:config.zombieHp,
+                            i<2?config.ammo:0,i<2?config.barriers:0,0,0,i<2?-1:(i-2)/2,Chase};
+        }
+        goals.fill(-1);
+        lastGoal.fill(-1);
+        view.remaining=config.time;
+        view.required=config.fuses;
+        view.phase=Search;
+        refill=config.restock;
+        if (config.parallel) workers.start();
+    }
+    void event(int kind,int actor,int value=0) {
+        if (events.size()==512) events.pop();
+        events.push({kind,actor,value});
+    }
+    bool clear(float x,float y) const {
+        constexpr float radius=.23f;
+        for(float dx : {-radius,radius}) for(float dy : {-radius,radius}) {
+            float xx=x+dx, yy=y+dy;
+            if(xx<0 || yy<0 || xx>=Width || yy>=Height) return false;
+            int tile=view.tiles[cell(xx,yy)];
+            if (!open(tile) || (tile==Exit && view.phase!=Escape)) return false;
+        }
+        return true;
+    }
+    void move(Actor& actor,float dx,float dy) const {
+        if(clear(actor.x+dx,actor.y)) actor.x+=dx;
+        if(clear(actor.x,actor.y+dy)) actor.y+=dy;
+    }
+    bool visible(float x,float y,float xx,float yy) const {
+        // Traverse every tile crossed by the segment, including both sides of a corner.
+        int atX=int(x), atY=int(y), endX=int(xx), endY=int(yy);
+        float dx=xx-x, dy=yy-y;
+        int stepX=dx<0?-1:1, stepY=dy<0?-1:1;
+        float infinity=std::numeric_limits<float>::infinity();
+        float deltaX=dx==0?infinity:std::abs(1/dx);
+        float deltaY=dy==0?infinity:std::abs(1/dy);
+        float nextX=dx==0?infinity:(atX+(stepX>0)-x)/dx;
+        float nextY=dy==0?infinity:(atY+(stepY>0)-y)/dy;
+        auto transparent=[&](int col,int row) {
+            int tile=view.tiles[row*Width+col];
+            return open(tile) && (tile!=Exit || view.phase==Escape);
+        };
+        while(atX!=endX || atY!=endY) {
+            if(atX==endX) nextX=infinity;
+            if(atY==endY) nextY=infinity;
+            if(nextX==nextY) {
+                if(!transparent(atX+stepX,atY) || !transparent(atX,atY+stepY)) return false;
+                atX+=stepX;
+                atY+=stepY;
+                nextX+=deltaX;
+                nextY+=deltaY;
+            } else if(nextX<nextY) {
+                atX+=stepX;
+                nextX+=deltaX;
+            } else {
+                atY+=stepY;
+                nextY+=deltaY;
+            }
+            if(!transparent(atX,atY)) return false;
+        }
+        return true;
+    }
+    float distance(const Actor& actor,int at) const {
+        return std::hypot(actor.x-(at%Width+.5f),actor.y-(at/Width+.5f));
+    }
+    void fire(int i) {
+        auto& actor=view.actors[i];
+        if(actor.ammo==0 || cooldown[i]>elapsed) return;
+        --actor.ammo;
+        event(Shot,i);
+        cooldown[i]=elapsed+config.fireDelay;
+        float nearest=config.range;
+        int target=-1;
+        for(int j=2;j<6;++j) {
+            auto& enemy=view.actors[j];
+            float dx=enemy.x-actor.x,dy=enemy.y-actor.y;
+            float forward=dx*actor.fx+dy*actor.fy;
+            if(forward<0 || forward>nearest || std::abs(dx*actor.fy-dy*actor.fx)>.45f ||
+                !visible(actor.x,actor.y,enemy.x,enemy.y)) continue;
+            if(enemy.ai==Stun) continue;
+            target=j;
+            nearest=forward;
+        }
+        if(target<0) return;
+        auto& enemy=view.actors[target];
+        enemy.hp=std::max(0,enemy.hp-config.damage);
+        event(Hit,target,enemy.hp);
+        if(enemy.hp==0) {
+            enemy.ai=Stun;
+            view.pathCounts[target-2]=0;
+            lastGoal[target-2]=-1;
+            stunned[target]=elapsed+config.stunTime;
+            event(Stunned,target);
+        }
+    }
+    void interact(int i) {
+        auto& actor=view.actors[i];
+        int best=-1;
+        float nearest=config.useRange;
+        for(int at=0;at<Cells;++at) {
+            int tile=view.tiles[at];
+            if(tile!=Furniture && tile!=Generator && tile!=Ammo && tile!=Supply) continue;
+            float d=distance(actor,at);
+            if(d>nearest) continue;
+            // Sample the approach up to, but excluding, the interactable tile.
+            float x=at%Width+.5f, y=at/Width+.5f;
+            float dx=x-actor.x, dy=y-actor.y;
+            float enter=1.f-.5001f/std::max(.5001f,std::max(std::abs(dx),std::abs(dy)));
+            if(!visible(actor.x,actor.y,actor.x+dx*enter,actor.y+dy*enter)) continue;
+            nearest=d;
+            best=at;
+        }
+        if(best<0) return;
+        switch(view.tiles[best]) {
+        case Furniture:
+            view.tiles[best]=Searched;
+            if(hidden[best]) {
+                hidden[best]=false;
+                event(Found,i,++view.fuses);
+                if(view.phase==Search && view.fuses==view.required) view.phase=Gather;
+            } else event(Empty,i);
+            break;
+        case Ammo:
+            if(ammoStock.take()) {
+                actor.ammo+=config.clip;
+                event(Resupply,i,config.clip);
+            }
+            break;
+        case Supply:
+            if(barrierStock.take()) {
+                ++actor.barriers;
+                event(Resupply,i,1);
+            }
+            break;
+        case Generator:
+            if(view.phase==Gather && distance(view.actors[1-i],Gen)<=config.useRange) {
+                if(!mounted) {
+                    mounted=true;
+                    mountedTick=tickNumber;
+                    event(Mounted,i);
+                } else if(mountedTick!=tickNumber) {
+                    view.operatorId=i;
+                    view.phase=Power;
+                }
+            }
+            break;
+        }
+    }
+    void build(int i) {
+        auto& actor=view.actors[i];
+        if(actor.barriers==0) return;
+        int x=int(actor.x), y=int(actor.y);
+        if(std::abs(actor.fx)>=std::abs(actor.fy)) x+=actor.fx>=0?1:-1;
+        else y+=actor.fy>=0?1:-1;
+        if(x<=0 || x>=Width-1 || y<=0 || y>=Height-1) return;
+        int at=y*Width+x;
+        if(view.tiles[at]!=Floor) return;
+        for(auto& other:view.actors) {
+            if(!other.escaped && std::abs(other.x-x-.5f)<.74f && std::abs(other.y-y-.5f)<.74f) return;
+        }
+        view.tiles[at]=Barrier;
+        expiry[at]=elapsed+config.barrierTime;
+        --actor.barriers;
+        ++view.mapVersion;
+        event(Placed,i,at);
+    }
+    void tick() {
+        ++tickNumber;
+        struct Motion { float facingX,facingY,x,y; };
+        std::array<Motion,2> motions{};
+        std::array<Input,2> commands;
+        std::array<Actor,2> previous;
+        {
+            std::lock_guard lock(state);
+            if(view.phase< Search || view.phase>=Win) return;
+            elapsed=float(double(tickNumber)/60.);
+            view.remaining=std::max(0.f,config.time-elapsed);
+            if(view.remaining<=0) { view.phase=Lose; return; }
+            commands=inputs;
+            std::copy_n(view.actors,2,previous.begin());
+            for(auto& input:inputs) input.pressed=0;
+        }
+        workers.run(0,2,[&](int i) {
+            float x=float(commands[i].x),y=float(commands[i].y);
+            float norm=std::max(1.f,std::hypot(x,y));
+            float dx=x/norm, dy=y/norm;
+            motions[i]={dx,dy,previous[i].x+dx*config.speed*Step,previous[i].y+dy*config.speed*Step};
+        },config.parallel!=0);
+        std::array<int32_t,Cells> grid;
+        std::array<int,4> starts{}, destinations{};
+        unsigned active=0;
+        int version;
+        {
+            std::lock_guard lock(state);
+            if(elapsed>=refill) {
+                ammoStock.refill();
+                barrierStock.refill();
+                refill+=config.restock;
+            }
+            for(int at=0;at<Cells;++at) if(view.tiles[at]==Barrier && elapsed>=expiry[at]) {
+                view.tiles[at]=Floor;
+                ++view.mapVersion;
+            }
+            const int phaseAtStart=view.phase;
+            for(int i=0;i<2;++i) {
+                auto& actor=view.actors[i];
+                if(actor.escaped || view.operatorId==i) continue;
+                auto [dx,dy,x,y]=motions[i];
+                if(dx!=0 || dy!=0) {
+                    actor.fx=dx;
+                    actor.fy=dy;
+                    move(actor,x-actor.x,y-actor.y);
+                }
+                int at=cell(actor.x,actor.y);
+                if(view.tiles[at]==Heal) {
+                    ++actor.heals;
+                    view.tiles[at]=Floor;
+                }
+                if(view.phase==Escape && at==Door) {
+                    actor.escaped=1;
+                    event(Escaped,i);
+                    continue;
+                }
+                if(commands[i].held & Shoot) fire(i);
+                if((commands[i].pressed & Recover) && actor.heals>0 && actor.hp<config.hp) {
+                    --actor.heals;
+                    actor.hp=std::min(config.hp,actor.hp+config.heal);
+                    event(Healed,i,actor.hp);
+                }
+                if(commands[i].pressed & Build) build(i);
+                if(commands[i].pressed & Use) interact(i);
+            }
+            if(view.actors[0].escaped && view.actors[1].escaped) { view.phase=Win; return; }
+            if(view.phase==Power && (commands[view.operatorId].held & Use)) {
+                charge+=Step;
+                view.progress=std::min(1.f,charge/config.powerTime);
+                if(charge+1e-5f>=config.powerTime) {
+                    view.progress=1;
+                    view.operatorId=-1;
+                    view.phase=Escape;
+                    ++view.mapVersion;
+                    event(Powered,-1);
+                }
+            }
+            bool refresh=elapsed>=positionRefresh || phaseAtStart!=view.phase;
+            if(refresh) positionRefresh=elapsed+config.targetPeriod;
+            std::copy_n(view.tiles,Cells,grid.begin());
+            if(view.phase!=Escape) grid[Door]=Wall;
+            version=view.mapVersion;
+            for(int j=0;j<4;++j) {
+                auto& enemy=view.actors[j+2];
+                int target=view.phase==Power?1-view.operatorId:j/2;
+                if(view.actors[target].escaped) target=1-target;
+                if(refresh || enemy.target!=target || goals[j]<0) goals[j]=cell(view.actors[target].x,view.actors[target].y);
+                enemy.target=target;
+                if(enemy.ai==Stun && elapsed<stunned[j+2]) continue;
+                if(enemy.ai==Stun) { enemy.hp=config.zombieHp; enemy.ai=Chase; }
+                starts[j]=cell(enemy.x,enemy.y);
+                destinations[j]=goals[j];
+                if(lastGoal[j]!=goals[j] || lastMap[j]!=version || lastStart[j]!=starts[j]) {
+                    active |= 1u<<(j+2);
+                }
+            }
+        }
+        workers.run(2,6,[&](int i) {
+            int j=i-2;
+            auto route=path(grid.data(),Width,Height,starts[j],destinations[j]);
+            std::lock_guard lock(resultsMutex);
+            results.push({j,destinations[j],version,tickNumber,std::move(route)});
+        },config.parallel!=0,active);
+        std::queue<Result> completed;
+        {
+            std::lock_guard lock(resultsMutex);
+            completed.swap(results);
+        }
+        std::lock_guard lock(state);
+        while(!completed.empty()) {
+            auto& result=completed.front();
+            int j=result.actor;
+            if(result.mapVersion==view.mapVersion && result.goal==goals[j] && result.tick==tickNumber) {
+                lastGoal[j]=result.goal;
+                lastMap[j]=result.mapVersion;
+                lastStart[j]=starts[j];
+                view.pathCounts[j]=int(result.route.size());
+                std::copy(result.route.begin(),result.route.end(),view.paths+j*Cells);
+            }
+            completed.pop();
+        }
+        for(int j=0;j<4;++j) {
+            auto& enemy=view.actors[j+2];
+            if(enemy.ai==Stun) continue;
+            int victim=-1;
+            for(int i=0;i<2;++i) {
+                auto& candidate=view.actors[i];
+                if(!candidate.escaped && std::hypot(candidate.x-enemy.x,candidate.y-enemy.y)<=config.biteRange &&
+                    visible(enemy.x,enemy.y,candidate.x,candidate.y)) { victim=i; break; }
+            }
+            if(victim>=0) {
+                enemy.ai=Attack;
+                if(cooldown[j+2]<=elapsed) {
+                    cooldown[j+2]=elapsed+config.biteDelay;
+                    auto& player=view.actors[victim];
+                    player.hp=std::max(0,player.hp-config.bite);
+                    event(Hit,victim,player.hp);
+                    if(player.hp==0) { view.phase=Lose; break; }
+                }
+                continue;
+            }
+            int count=view.pathCounts[j];
+            if(count==0 && starts[j]!=goals[j]) { enemy.ai=Blocked; continue; }
+            enemy.ai=Chase;
+            // Center along the orthogonal axis before turning through a doorway.
+            int current=cell(enemy.x,enemy.y);
+            int next=count?view.paths[j*Cells]:goals[j];
+            float dx=next%Width+.5f-enemy.x, dy=next/Width+.5f-enemy.y;
+            if(next%Width!=current%Width && std::abs(dy)>.001f) dx=0;
+            if(next/Width!=current/Width && std::abs(dx)>.001f) dy=0;
+            float length=std::hypot(dx,dy);
+            if(length>0) {
+                float ratio=std::min(1.f,config.zombieSpeed*Step/length);
+                move(enemy,dx*ratio,dy*ratio);
+            }
+        }
+    }
+    std::array<int,4> lastMap{}, lastStart{};
+};
+
+// API entry points serialize lifetime and Tick. Workers never acquire this mutex.
+std::mutex lifecycle;
+std::unique_ptr<Game> game;
+
+bool valid(const GameConfig& c) {
+    for(float v:{c.time,c.powerTime,c.speed,c.fireDelay,c.range,c.zombieSpeed,c.biteDelay,
+                 c.stunTime,c.barrierTime,c.restock,c.targetPeriod,c.biteRange,c.useRange})
+        if(!std::isfinite(v) || v<=0 || v>3600) return false;
+    return c.speed<=20 && c.zombieSpeed<=20 && c.hp>0 && c.hp<=100000 && c.zombieHp>0 &&
+           c.zombieHp<=100000 && c.damage>0 && c.damage<=100000 && c.bite>0 && c.bite<=100000 &&
+           c.heal>=0 && c.heal<=100000 && c.ammo>=0 && c.ammo<=100000 && c.clip>0 && c.clip<=1000 &&
+           c.barriers>=0 && c.barriers<=1000 && c.healCount>=0 && c.healCount<=25 &&
+           c.ammoStock>=0 && c.ammoStock<=1024 && c.barrierStock>=0 && c.barrierStock<=1024 &&
+           c.fuses>0 && c.fuses<=15 && (c.parallel==0 || c.parallel==1);
+}
+}
+
+int InitializeGame(const GameConfig* config,int bytes) {
+    if(config && (bytes!=sizeof(GameConfig) || !valid(*config))) return 0;
+    try {
+        auto next=std::make_unique<Game>(config?*config:GameConfig{});
+        {
+            std::lock_guard lock(lifecycle);
+            game.swap(next);
+        }
+        return 1;
+    } catch(...) { return 0; }
+}
+int StartGame(uint32_t seed) {
+    std::lock_guard lock(lifecycle);
+    if(!game || game->view.phase!=Ready || game->stopping) return 0;
+    try { game->start(seed); return 1; }
+    catch(...) { game->stopping=true; return 0; }
+}
+int SubmitPlayerInput(int player,const Input* input) {
+    std::lock_guard lock(lifecycle);
+    if(!game || !input || player<0 || player>=2 || game->stopping) return 0;
+    std::lock_guard state(game->state);
+    auto& target=game->inputs[player];
+    target.x=std::clamp(input->x,-1,1);
+    target.y=std::clamp(input->y,-1,1);
+    target.held=input->held & 15;
+    target.pressed|=input->pressed & 15;
+    return 1;
+}
+int UpdateGame(float elapsed) {
+    std::lock_guard lock(lifecycle);
+    if(!game || game->stopping || !std::isfinite(elapsed) || elapsed<0) return 0;
+    try {
+        game->accumulator+=std::min(elapsed,.25f);
+        while(game->accumulator>=Step) {
+            game->accumulator-=Step;
+            game->tick();
+        }
+        return 1;
+    } catch(...) { game->stopping=true; return 0; }
+}
+int GetGameSnapshot(Snapshot* output,int bytes) {
+    std::lock_guard lock(lifecycle);
+    if(!game || !output || bytes!=sizeof(Snapshot)) return 0;
+    std::lock_guard state(game->state);
+    *output=game->view;
+    output->ammoStock=game->ammoStock.count;
+    output->barrierStock=game->barrierStock.count;
+    output->workers=game->workers.live.load();
+    return 1;
+}
+int PollGameEvents(GameEvent* output,int capacity) {
+    std::lock_guard lock(lifecycle);
+    if(!game || !output || capacity<1) return 0;
+    std::lock_guard state(game->state);
+    int count=0;
+    while(count<capacity && !game->events.empty()) {
+        output[count++]=game->events.front();
+        game->events.pop();
+    }
+    return count;
+}
+void RequestStopGame() {
+    std::unique_ptr<Game> retired;
+    {
+        std::lock_guard lock(lifecycle);
+        if(game) game->stopping=true;
+        retired.swap(game);
+    }
+}
+void ShutdownGame() { RequestStopGame(); }
+int FindGridPath(const int32_t* grid,int width,int height,int start,int goal,int32_t* output,int capacity) {
+    if(!grid || width<1 || height<1 || width>256 || height>256 || start<0 || goal<0 ||
+       start>=width*height || goal>=width*height || !output || capacity<0) return -1;
+    if(!open(grid[start]) || !open(grid[goal])) return -1;
+    try {
+        auto route=path(grid,width,height,start,goal);
+        if((route.empty() && start!=goal) || int(route.size())>capacity) return -1;
+        std::copy(route.begin(),route.end(),output);
+        return int(route.size());
+    } catch(...) { return -1; }
+}
