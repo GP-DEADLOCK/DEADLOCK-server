@@ -1,4 +1,6 @@
 #include "game.h"
+#include "laboratory.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -77,45 +79,98 @@ void paths() {
     grid[12]=Floor;
     check(FindGridPath(grid.data(),5,5,10,14,route.data(),25)==4,"path restored");
 }
-void contention() {
+
+void goTo(int player,int destination) {
+    auto s=snapshot();
+    auto& actor=s.actors[player];
+    int start=laboratory::at(int(actor.x),int(actor.y));
+    if(s.phase!=Escape) s.tiles[laboratory::exit]=Wall;
+    for(int i=0;i<6;++i) {
+        if(i==player || s.actors[i].escaped) continue;
+        int at=laboratory::at(int(s.actors[i].x),int(s.actors[i].y));
+        if(at!=start) s.tiles[at]=Wall;
+    }
+    std::array<int32_t,Cells> route{};
+    int count=FindGridPath(s.tiles,Width,Height,start,destination,route.data(),Cells);
+    check(count>=0,"script path");
+    for(int i=0;i<count;++i) {
+        int from=i==0?start:route[i-1];
+        int at=route[i], axis=from/Width==at/Width?0:1;
+        moveTo(player,axis,axis==0?at%Width+.5f:at/Width+.5f);
+    }
+}
+void verifyLayout() {
     GameConfig config;
-    config.biteDelay=3500;
-    config.zombieSpeed=.1f;
+    config.parallel=0;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"layout start");
+    auto a=snapshot();
+    check(Width==48 && Height==36 && a.phase==Search && a.required==4 && a.fuses==0,"map ABI and starting fuses");
+    check(std::count(a.tiles,a.tiles+Cells,Furniture)==15,"15 furniture tiles");
+    auto accessible=[&](int to) {
+        std::array<int32_t,Cells> route{};
+        return FindGridPath(a.tiles,Width,Height,laboratory::spawn[0],to,route.data(),Cells)>=0;
+    };
+    for(int i:laboratory::furniture) {
+        check(a.tiles[i]==Furniture && (a.appearance[i]&0xf)!=0,"furniture type and room");
+        check(accessible(i-1)||accessible(i+1)||accessible(i-Width)||accessible(i+Width),"furniture accessible");
+    }
+    for(const auto& actor:a.actors) {
+        check(actor.x>0 && actor.x<Width && actor.y>0 && actor.y<Height,"valid world coordinates");
+        int i=laboratory::at(int(actor.x),int(actor.y));
+        check(a.tiles[i]==Floor && accessible(i),"valid actor spawn");
+    }
+    for(int at:laboratory::chokes) {
+        check(a.tiles[at]==Floor && accessible(at) && (a.appearance[at]&0x100),"reachable marked choke");
+        bool narrow=(a.tiles[at-1]==Wall&&a.tiles[at+1]==Wall)||(a.tiles[at-Width]==Wall&&a.tiles[at+Width]==Wall);
+        check(narrow,"one-tile choke");
+    }
+    check(accessible(laboratory::generator-1)&&accessible(laboratory::exit),"generator and exit route");
+    check(a.tiles[laboratory::at(23,17)]==Wall,"central partition");
+    std::ofstream map("lab48-map.txt");
+    check(bool(map),"map report");
+    for(int y=0;y<Height;++y) {
+        for(int x=0;x<Width;++x) {
+            int i=laboratory::at(x,y);
+            char mark=".#F?GEAMHBR"[a.tiles[i]];
+            if(a.tiles[i]==Floor && (a.appearance[i]&15)) mark=char('0'+(a.appearance[i]&15));
+            if(a.appearance[i]&0x100) mark='+';
+            for(unsigned j=0;j<laboratory::spawn.size();++j)
+                if(laboratory::spawn[j]==i) mark=char('p'+j);
+            for(unsigned j=0;j<laboratory::zombies.size();++j)
+                if(laboratory::zombies[j]==i) mark="abcd"[j];
+            map<<mark;
+        }
+        map<<'\n';
+    }
+    ShutdownGame();
+    check(InitializeGame(&config,sizeof config) && StartGame(123),"new seed");
+    auto b=snapshot();
+    for(int i:laboratory::furniture)
+        check(b.tiles[i]==a.tiles[i] && b.appearance[i]==a.appearance[i],"seed does not expose fuse placement");
+    ShutdownGame();
+}
+void contention() {
+    using laboratory::at;
+    GameConfig config;
+    config.graceTime=90;
     config.fuses=15;
     config.ammoStock=1;
     config.barrierTime=.25f;
     check(InitializeGame(&config,sizeof config) && StartGame(123),"contention start");
-    for(int i=0;i<2;++i) {
-        moveTo(i,0,11.5f);
-        moveTo(i,1,10.5f);
-        input(i,1,0);
-        tick();
-        input(i,0,0);
-    }
-    input(0,0,0,0,Build);
-    input(1,0,0,0,Build);
-    tick();
+    goTo(0,at(23,28)); goTo(1,at(25,28));
+    input(0,1,0); input(1,-1,0); tick();
+    input(0,0,0,0,Build); input(1,0,0,0,Build); tick();
     auto s=snapshot();
-    check(s.mapVersion==1 && s.actors[0].barriers+s.actors[1].barriers==3,"one same-tile barrier");
+    check(s.tiles[at(24,28)]==Barrier && s.mapVersion==1 &&
+           s.actors[0].barriers+s.actors[1].barriers==3,"one same-tile barrier");
     tick(20);
     check(snapshot().mapVersion==2,"barrier expiration invalidates paths");
-    for(int i=0;i<2;++i) {
-        moveTo(i,0,3.5f);
-        moveTo(i,1,13.5f);
-    }
-    input(0,0,0,0,Use);
-    input(1,0,0,0,Use);
-    tick();
+    goTo(0,at(4,32)); goTo(1,at(5,31));
+    input(0,0,0,0,Use); input(1,0,0,0,Use); tick();
     s=snapshot();
     check(s.ammoStock==0 && s.actors[0].ammo+s.actors[1].ammo==24,"one shared ammo reservation");
-    for(int i=0;i<2;++i) {
-        moveTo(i,1,7.5f);
-        moveTo(i,1,3.5f);
-        moveTo(i,0,2.5f);
-    }
-    input(0,0,0,0,Use);
-    input(1,0,0,0,Use);
-    tick();
+    goTo(0,at(3,4)); goTo(1,at(4,5));
+    input(0,0,0,0,Use); input(1,0,0,0,Use); tick();
     check(snapshot().fuses==1,"same furniture grants one fuse");
     ShutdownGame();
     config.time=.1f;
@@ -125,79 +180,152 @@ void contention() {
     RequestStopGame();
     check(!UpdateGame(0),"stop releases current session");
 }
-void play(int parallel) {
+std::array<bool,15> play(int parallel,uint32_t seed) {
+    using laboratory::at;
     GameConfig config;
     config.parallel=parallel;
     config.bite=1;
     config.biteDelay=3500;
-    config.zombieSpeed=.1f;
+    config.zombieSpeed=.02f;
     config.powerTime=.25f;
-    check(InitializeGame(&config,sizeof config) && StartGame(42),"start");
+    check(InitializeGame(&config,sizeof config) && StartGame(seed),"start");
     auto s=snapshot();
     check(s.workers==(parallel?6:0) && s.phase==Search,"worker count");
-    input(0,0,0,0,Build);
-    input(1,0,0,0,Build);
-    tick();
-    check(snapshot().mapVersion==1,"occupied tile and successful barrier");
-    moveTo(0,1,7.5f);
-    for(int room=0;room<5;++room) {
-        float left=float(1+room*5);
-        moveTo(0,0,left+2.5f);
-        moveTo(0,1,3.5f);
-        moveTo(0,0,left+1.5f);
-        input(0,0,0,Use,Use); tick();
-        moveTo(0,0,left+2.5f);
-        moveTo(0,1,2.5f);
-        input(0,0,0,Use,Use); tick();
-        moveTo(0,1,1.5f);
-        moveTo(0,0,left+1.5f);
-        input(0,0,0,Use,Use); tick();
-        moveTo(0,0,left+2.5f);
-        moveTo(0,1,7.5f);
-    }
-    check(snapshot().fuses==4 && snapshot().phase==Gather,"four unique fuses");
+    std::array<bool,15> discovered{};
     std::array<GameEvent,64> events{};
     int empty=0, fuses=0;
-    while(int count=PollGameEvents(events.data(),int(events.size())))
-        for(int i=0;i<count;++i) {
-            if(events[i].kind==Empty) ++empty;
-            if(events[i].kind==Found) ++fuses;
-        }
+    for(unsigned i=0;i<laboratory::furniture.size();++i) {
+        int tile=laboratory::furniture[i];
+        goTo(0,tile+Width);
+        input(0,0,0,Use,Use); tick();
+        check(snapshot().tiles[tile]==Searched,"furniture searched once");
+        while(int count=PollGameEvents(events.data(),int(events.size())))
+            for(int j=0;j<count;++j) {
+                if(events[j].kind==Empty) ++empty;
+                if(events[j].kind==Found) { ++fuses; discovered[i]=true; }
+            }
+    }
+    check(snapshot().fuses==4 && snapshot().phase==Gather,"four unique fuses");
     check(empty==11 && fuses==4,"four finds and eleven empty searches");
-    moveTo(0,0,13.5f);
-    moveTo(0,1,12.5f);
-    moveTo(1,1,12.5f);
+    goTo(0,at(42,31)); goTo(1,at(43,30));
     input(0,0,0,Use,Use); input(1,0,0,Use,Use); tick();
     check(snapshot().phase==Gather,"mount fuses");
     input(0,0,0,Use,Use); input(1,0,0,Use,Use); tick();
     s=snapshot();
     check(s.phase==Power && s.operatorId==0 && s.actors[2].target==1,"generator and retarget");
-    float x=s.actors[0].x, progress=s.progress;
-    input(0,1,0,Shoot,Build);
-    input(1,1,0);
-    tick(10);
+    float x=s.actors[0].x, px=s.actors[1].y, progress=s.progress;
+    input(0,1,0,Shoot,Build); input(1,0,-1); tick(10);
     s=snapshot();
-    check(s.progress==progress && s.actors[0].x==x && s.actors[0].ammo==8 && s.actors[1].x>14.5f,"operator locked and partner moves");
-    input(1,0,0);
-    input(0,0,0,Use);
-    tick(20);
+    check(s.progress==progress && s.actors[0].x==x && s.actors[0].ammo==8 && s.actors[1].y<px,"operator locked and partner moves");
+    input(1,0,0); input(0,0,0,Use); tick(20);
     check(snapshot().phase==Escape && snapshot().actors[2].target==0,"generator completed");
     int completions=0;
     while(int count=PollGameEvents(events.data(),int(events.size())))
         for(int i=0;i<count;++i) if(events[i].kind==Powered) ++completions;
     check(completions==1,"single power completion event");
-    moveTo(1,0,24.5f);
-    moveTo(1,1,13.5f);
+    goTo(1,laboratory::exit);
     check(snapshot().actors[1].escaped && snapshot().actors[5].target==0,"one escaped and retargeted");
-    moveTo(0,0,24.5f);
-    moveTo(0,1,13.5f);
+    goTo(0,laboratory::exit);
     check(snapshot().phase==Win,"both escaped");
     ShutdownGame();
     check(!UpdateGame(0),"shutdown");
+    return discovered;
+}
+void balanceAndDetour() {
+    using laboratory::at;
+    std::ofstream csv("lab48-validation.csv");
+    check(bool(csv),"validation CSV");
+    csv<<"scenario,measurement,value,unit\n";
+    GameConfig config;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"default balance start");
+    auto initial=snapshot();
+    tick(TickRate*5);
+    auto grace=snapshot();
+    for(int i=2;i<6;++i)
+        check(initial.actors[i].x==grace.actors[i].x && initial.actors[i].y==grace.actors[i].y &&
+              grace.actors[i].ai==Idle && grace.pathCounts[i-2]==0,"full five-second grace");
+    float traveled=0, maxStep=0;
+    auto previous=grace.actors[2];
+    for(int i=0;i<TickRate;++i) {
+        tick();
+        auto current=snapshot().actors[2];
+        float step=std::hypot(current.x-previous.x,current.y-previous.y);
+        traveled+=step;
+        maxStep=std::max(maxStep,step);
+        previous=current;
+    }
+    check(std::abs(traveled-1.6f)<.002f && maxStep<=1.6f/TickRate+.00001f,"measured zombie velocity");
+    csv<<"default,grace,5,seconds\n"
+       <<"default,zombie_a_distance_in_one_second,"<<traveled<<",tiles\n"
+       <<"default,max_zombie_a_step,"<<maxStep<<",tiles\n";
+    ShutdownGame();
+
+    config.graceTime=20;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"attack start");
+    goTo(0,at(7,9));
+    auto s=snapshot();
+    int used=int(std::lround((config.time-s.remaining)*TickRate));
+    tick(20*TickRate-used);
+    check(snapshot().actors[0].hp==100,"no grace-period damage");
+    tick();
+    check(snapshot().actors[0].hp==90,"first bite after grace");
+    tick(89);
+    check(snapshot().actors[0].hp==90,"no premature second bite");
+    tick();
+    check(snapshot().actors[0].hp==80,"second bite at 90 ticks");
+    csv<<"attack,zombie_bite_interval,90,ticks\n";
+    ShutdownGame();
+
+    config.graceTime=0;
+    config.zombieSpeed=.001f;
+    config.targetPeriod=.01f;
+    config.barrierTime=1;
+    check(InitializeGame(&config,sizeof config) && StartGame(42),"live detour start");
+    goTo(0,at(7,11));
+    input(0,0,-1); tick();
+    auto before=snapshot();
+    input(0,0,0,0,Build); tick();
+    auto blocked=snapshot();
+    int choke=at(7,10);
+    check(blocked.tiles[choke]==Barrier && blocked.mapVersion==before.mapVersion+1,"live choke barrier");
+    check(blocked.pathCounts[0]>before.pathCounts[0],"zombie takes longer return route");
+    check(std::find(blocked.paths,blocked.paths+blocked.pathCounts[0],choke)==blocked.paths+blocked.pathCounts[0],
+          "live route excludes barricade");
+    check(std::find(before.paths,before.paths+before.pathCounts[0],choke)!=before.paths+before.pathCounts[0],
+          "original live path used choke");
+    input(0,0,-1); tick(12);
+    check(snapshot().actors[0].y>=11.22f,"character cannot cross barricade");
+    input(0,0,0);
+    tick(TickRate+1);
+    auto reopened=snapshot();
+    check(reopened.tiles[choke]==Floor && reopened.mapVersion==blocked.mapVersion+1 &&
+          reopened.pathCounts[0]==before.pathCounts[0],"expired barricade restores route");
+    goTo(1,at(7,9));
+    input(0,0,1); input(1,0,1); tick();
+    input(0,0,0,0,Build); input(1,0,0,0,Build); tick();
+    input(1,1,0); tick(17);
+    input(1,0,0);
+    auto isolated=snapshot();
+    check(isolated.tiles[choke]==Barrier && isolated.tiles[at(7,12)]==Barrier &&
+          isolated.actors[2].ai==Blocked && isolated.pathCounts[0]==0,"sealed player alcove produces Blocked");
+    tick(TickRate+1);
+    check(snapshot().actors[2].ai!=Blocked,"blocked AI recovers after expiration");
+    for(int i=0;i<3;++i) {
+        auto state=snapshot();
+        int count=state.pathCounts[0];
+        for(int j=0;j<count;++j) check(state.tiles[state.paths[j]]!=Barrier,"no path crosses active barriers");
+        tick();
+    }
+    csv<<"choke_7_10,unblocked,"<<before.pathCounts[0]<<",edges\n"
+       <<"choke_7_10,blocked,"<<blocked.pathCounts[0]<<",edges\n"
+       <<"choke_7_10,expired,"<<reopened.pathCounts[0]<<",edges\n";
+    std::cout<<"Measured zombie A: "<<traveled<<" tiles/s; choke (7,10): "<<before.pathCounts[0]
+             <<" -> "<<blocked.pathCounts[0]<<" -> "<<reopened.pathCounts[0]<<" edges\n";
+    ShutdownGame();
 }
 void benchmark() {
     using Clock=std::chrono::steady_clock;
-    std::ofstream csv("measurements.csv");
+    std::ofstream csv("lab48-benchmarks.csv");
     check(bool(csv),"open CSV");
     csv<<"experiment,size,mode,workers,iterations,microseconds,checksum\n";
     for(int size:{32,64,128}) for(int dynamic:{0,1}) for(int workers:{1,2,4}) {
@@ -231,7 +359,7 @@ void benchmark() {
         auto start=Clock::now();
         tick(1200);
         auto us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
-        csv<<"tick,26,"<<period<<','<<(parallel?6:0)<<",1200,"<<us<<','<<snapshot().phase<<'\n';
+        csv<<"tick,48,"<<period<<','<<(parallel?6:0)<<",1200,"<<us<<','<<snapshot().phase<<'\n';
         ShutdownGame();
     }
     for(bool copy:{false,true}) {
@@ -313,12 +441,11 @@ int main() try {
     operatingSystems(); std::cout<<"PASS counters and semaphores\n";
     paths(); std::cout<<"PASS A* and dynamic grid\n";
     contention(); std::cout<<"PASS shared fuse, stock and barrier, expiry and timeout\n";
-    play(0); std::cout<<"PASS scripted serial escape\n";
-    play(1); std::cout<<"PASS scripted parallel escape and teardown\n";
-    benchmark(); std::cout<<"PASS measurements.csv\n";
+    verifyLayout(); std::cout<<"PASS 48x36 layout and hidden state\n";
+    auto layout=play(0,42); check(layout==play(1,42),"fixed seed replay"); check(layout!=play(1,123),"changed seed changes hidden sites");
+    balanceAndDetour(); benchmark(); std::cout<<"PASS lab48 validation and benchmarks\n";
 } catch(const std::exception& failure) {
     ShutdownGame();
     std::cerr<<failure.what()<<'\n';
     return 1;
 }
-

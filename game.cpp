@@ -1,4 +1,5 @@
 #include "game.h"
+#include "laboratory.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,11 +16,9 @@
 #include <vector>
 
 namespace {
-constexpr float Step = 1.f / 60;
-constexpr std::array<int,2> Spawn{13 + 11*Width, 14 + 11*Width};
-constexpr std::array<int,4> DeadSpawn{8 + 7*Width, 17 + 7*Width, 8 + 9*Width, 17 + 9*Width};
-constexpr int Gen = 13 + 13*Width, Door = 24 + 13*Width;
-constexpr int AmmoCell = 2 + 13*Width, SupplyCell = 2 + 11*Width;
+constexpr float Step = 1.f / TickRate;
+constexpr int Gen = laboratory::generator, Door = laboratory::exit;
+uint64_t ticksFor(float seconds) { return uint64_t(std::ceil(double(seconds)*TickRate-1e-6)); }
 int cell(float x, float y) { return int(x) + Width * int(y); }
 bool open(int tile) { return tile == Floor || tile == Heal || tile == Exit; }
 
@@ -145,16 +144,18 @@ struct Game {
     std::array<Input,2> inputs{};
     std::array<bool,Cells> hidden{};
     std::array<float,Cells> expiry{};
-    std::array<float,6> cooldown{}, stunned{};
+    std::array<uint64_t,6> cooldown{}, stunned{};
     std::array<int,4> goals{}, lastGoal{};
-    float elapsed=0, accumulator=0, charge=0, positionRefresh=0, refill=0;
+    std::array<uint64_t,4> goalVersion{}, lastGoalVersion{};
+    float elapsed=0, accumulator=0, positionRefresh=0, refill=0;
+    uint64_t chargeTicks=0;
     bool mounted=false;
     uint64_t mountedTick=0;
     std::queue<GameEvent> events;
     std::mutex resultsMutex;
     struct Result {
         int actor, goal, mapVersion;
-        uint64_t tick;
+        uint64_t tick, goalVersion;
         std::vector<int> route;
     };
     std::queue<Result> results;
@@ -168,33 +169,19 @@ struct Game {
         view.maxHp = cfg.hp;
     }
     void start(uint32_t seed) {
-        for (int y=0;y<Height;++y) for(int x=0;x<Width;++x)
-            view.tiles[y*Width+x] = x==0 || y==0 || x==Width-1 || y==Height-1 ? Wall : Floor;
-        std::vector<int> furniture, recovery;
-        for (int room=0; room<5; ++room) {
-            int left=1+room*5;
-            for (int y=1;y<=6;++y) view.tiles[y*Width+left+4]=Wall;
-            for (int dx=0;dx<4;++dx) if(dx!=2) view.tiles[6*Width+left+dx]=Wall;
-            for (int i : {left+Width,left+3+2*Width,left+3*Width}) {
-                view.tiles[i]=Furniture;
-                furniture.push_back(i);
-            }
-            recovery.push_back(left+3+4*Width);
-        }
-        for (int x=3;x<23;++x) recovery.push_back(x+12*Width);
+        laboratory::populate(view);
+        auto furniture=laboratory::furniture;
+        auto recovery=laboratory::recovery;
         std::mt19937 random(seed);
         std::shuffle(furniture.begin(),furniture.end(),random);
         for (int i=0;i<config.fuses;++i) hidden[furniture[i]]=true;
-        std::shuffle(recovery.begin(),recovery.end(),random);
+        std::shuffle(recovery.begin(),recovery.begin()+4,random);
+        std::shuffle(recovery.begin()+1,recovery.end(),random);
         for(int i=0;i<config.healCount;++i) view.tiles[recovery[i]]=Heal;
-        view.tiles[Gen]=Generator;
-        view.tiles[Door]=Exit;
-        view.tiles[AmmoCell]=Ammo;
-        view.tiles[SupplyCell]=Supply;
         for (int i=0;i<6;++i) {
-            int at=i<2 ? Spawn[i] : DeadSpawn[i-2];
+            int at=i<2 ? laboratory::spawn[i] : laboratory::zombies[i-2];
             view.actors[i]={at%Width+.5f,at/Width+.5f,1,0,i<2?config.hp:config.zombieHp,
-                            i<2?config.ammo:0,i<2?config.barriers:0,0,0,i<2?-1:(i-2)/2,Chase};
+                            i<2?config.ammo:0,i<2?config.barriers:0,0,0,i<2?-1:(i-2)/2,i<2?Chase:Idle};
         }
         goals.fill(-1);
         lastGoal.fill(-1);
@@ -219,8 +206,17 @@ struct Game {
         return true;
     }
     void move(Actor& actor,float dx,float dy) const {
-        if(clear(actor.x+dx,actor.y)) actor.x+=dx;
-        if(clear(actor.x,actor.y+dy)) actor.y+=dy;
+        auto free=[&](float x,float y) {
+            if(!clear(x,y)) return false;
+            for(const auto& other:view.actors) {
+                if(&other==&actor || other.escaped) continue;
+                float dx=x-other.x,dy=y-other.y;
+                if(dx*dx+dy*dy < .46f*.46f) return false;
+            }
+            return true;
+        };
+        if(free(actor.x+dx,actor.y)) actor.x+=dx;
+        if(free(actor.x,actor.y+dy)) actor.y+=dy;
     }
     bool visible(float x,float y,float xx,float yy) const {
         // Traverse every tile crossed by the segment, including both sides of a corner.
@@ -261,10 +257,10 @@ struct Game {
     }
     void fire(int i) {
         auto& actor=view.actors[i];
-        if(actor.ammo==0 || cooldown[i]>elapsed) return;
+        if(actor.ammo==0 || cooldown[i]>tickNumber) return;
         --actor.ammo;
         event(Shot,i);
-        cooldown[i]=elapsed+config.fireDelay;
+        cooldown[i]=tickNumber+ticksFor(config.fireDelay);
         float nearest=config.range;
         int target=-1;
         for(int j=2;j<6;++j) {
@@ -285,7 +281,7 @@ struct Game {
             enemy.ai=Stun;
             view.pathCounts[target-2]=0;
             lastGoal[target-2]=-1;
-            stunned[target]=elapsed+config.stunTime;
+            stunned[target]=tickNumber+ticksFor(config.stunTime);
             event(Stunned,target);
         }
     }
@@ -369,7 +365,7 @@ struct Game {
         {
             std::lock_guard lock(state);
             if(view.phase< Search || view.phase>=Win) return;
-            elapsed=float(double(tickNumber)/60.);
+            elapsed=float(double(tickNumber)/TickRate);
             view.remaining=std::max(0.f,config.time-elapsed);
             if(view.remaining<=0) { view.phase=Lose; return; }
             commands=inputs;
@@ -428,9 +424,9 @@ struct Game {
             }
             if(view.actors[0].escaped && view.actors[1].escaped) { view.phase=Win; return; }
             if(view.phase==Power && (commands[view.operatorId].held & Use)) {
-                charge+=Step;
-                view.progress=std::min(1.f,charge/config.powerTime);
-                if(charge+1e-5f>=config.powerTime) {
+                ++chargeTicks;
+                view.progress=std::min(1.f,float(double(chargeTicks)/(TickRate*double(config.powerTime))));
+                if(chargeTicks>=ticksFor(config.powerTime)) {
                     view.progress=1;
                     view.operatorId=-1;
                     view.phase=Escape;
@@ -438,6 +434,7 @@ struct Game {
                     event(Powered,-1);
                 }
             }
+            if(tickNumber<=ticksFor(config.graceTime)) return;
             bool refresh=elapsed>=positionRefresh || phaseAtStart!=view.phase;
             if(refresh) positionRefresh=elapsed+config.targetPeriod;
             std::copy_n(view.tiles,Cells,grid.begin());
@@ -447,13 +444,18 @@ struct Game {
                 auto& enemy=view.actors[j+2];
                 int target=view.phase==Power?1-view.operatorId:j/2;
                 if(view.actors[target].escaped) target=1-target;
-                if(refresh || enemy.target!=target || goals[j]<0) goals[j]=cell(view.actors[target].x,view.actors[target].y);
+                if(refresh || enemy.target!=target || goals[j]<0) {
+                    int next=cell(view.actors[target].x,view.actors[target].y);
+                    if(next!=goals[j] || enemy.target!=target || phaseAtStart!=view.phase) ++goalVersion[j];
+                    goals[j]=next;
+                }
                 enemy.target=target;
-                if(enemy.ai==Stun && elapsed<stunned[j+2]) continue;
+                if(enemy.ai==Idle) enemy.ai=Chase;
+                if(enemy.ai==Stun && tickNumber<stunned[j+2]) continue;
                 if(enemy.ai==Stun) { enemy.hp=config.zombieHp; enemy.ai=Chase; }
                 starts[j]=cell(enemy.x,enemy.y);
                 destinations[j]=goals[j];
-                if(lastGoal[j]!=goals[j] || lastMap[j]!=version || lastStart[j]!=starts[j]) {
+                if(lastGoal[j]!=goals[j] || lastGoalVersion[j]!=goalVersion[j] || lastMap[j]!=version || lastStart[j]!=starts[j]) {
                     active |= 1u<<(j+2);
                 }
             }
@@ -462,7 +464,7 @@ struct Game {
             int j=i-2;
             auto route=path(grid.data(),Width,Height,starts[j],destinations[j]);
             std::lock_guard lock(resultsMutex);
-            results.push({j,destinations[j],version,tickNumber,std::move(route)});
+            results.push({j,destinations[j],version,tickNumber,goalVersion[j],std::move(route)});
         },config.parallel!=0,active);
         std::queue<Result> completed;
         {
@@ -473,8 +475,10 @@ struct Game {
         while(!completed.empty()) {
             auto& result=completed.front();
             int j=result.actor;
-            if(result.mapVersion==view.mapVersion && result.goal==goals[j] && result.tick==tickNumber) {
+            if(result.mapVersion==view.mapVersion && result.goal==goals[j] && result.tick==tickNumber &&
+               result.goalVersion==goalVersion[j]) {
                 lastGoal[j]=result.goal;
+                lastGoalVersion[j]=result.goalVersion;
                 lastMap[j]=result.mapVersion;
                 lastStart[j]=starts[j];
                 view.pathCounts[j]=int(result.route.size());
@@ -493,8 +497,8 @@ struct Game {
             }
             if(victim>=0) {
                 enemy.ai=Attack;
-                if(cooldown[j+2]<=elapsed) {
-                    cooldown[j+2]=elapsed+config.biteDelay;
+                if(cooldown[j+2]<=tickNumber) {
+                    cooldown[j+2]=tickNumber+ticksFor(config.biteDelay);
                     auto& player=view.actors[victim];
                     player.hp=std::max(0,player.hp-config.bite);
                     event(Hit,victim,player.hp);
@@ -526,6 +530,7 @@ std::mutex lifecycle;
 std::unique_ptr<Game> game;
 
 bool valid(const GameConfig& c) {
+    if(!std::isfinite(c.graceTime) || c.graceTime<0 || c.graceTime>3600) return false;
     for(float v:{c.time,c.powerTime,c.speed,c.fireDelay,c.range,c.zombieSpeed,c.biteDelay,
                  c.stunTime,c.barrierTime,c.restock,c.targetPeriod,c.biteRange,c.useRange})
         if(!std::isfinite(v) || v<=0 || v>3600) return false;

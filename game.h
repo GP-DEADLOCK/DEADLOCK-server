@@ -8,17 +8,17 @@
 #define API extern "C" __attribute__((visibility("default")))
 #endif
 
-constexpr int Width = 26, Height = 16, Cells = Width * Height;
-enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, Supply, Heal, Barrier };
+constexpr int Width = 48, Height = 36, Cells = Width * Height, TickRate = 60;
+enum Tile : int32_t { Floor, Wall, Furniture, Searched, Generator, Exit, Ammo, Supply, Heal, Barrier, Rack };
 enum Phase : int32_t { Ready, Search, Gather, Power, Escape, Win, Lose };
-enum Ai : int32_t { Chase, Attack, Blocked, Stun };
+enum Ai : int32_t { Chase, Attack, Blocked, Stun, Idle };
 enum Action : int32_t { Shoot = 1, Use = 2, Recover = 4, Build = 8 };
 enum EventType : int32_t { Found = 1, Empty, Powered, Shot, Hit, Healed, Resupply, Escaped, Placed, Stunned, Mounted };
 
 struct GameConfig {
     float time = 240, powerTime = 30, speed = 4, fireDelay = .5f, range = 6,
-          zombieSpeed = 2.5f, biteDelay = 1, stunTime = 10, barrierTime = 15,
-          restock = 20, targetPeriod = .5f, biteRange = 1.05f, useRange = 1.45f;
+          zombieSpeed = 1.6f, biteDelay = 1.5f, stunTime = 10, barrierTime = 15,
+          restock = 20, targetPeriod = .5f, biteRange = 1.05f, useRange = 1.45f, graceTime = 5;
     int32_t hp = 100, damage = 25, ammo = 8, barriers = 2, heal = 30,
             healCount = 4, zombieHp = 100, bite = 10, ammoStock = 3,
             clip = 8, barrierStock = 4, fuses = 4, parallel = 1;
@@ -32,11 +32,11 @@ struct Snapshot {
     int32_t phase, fuses, required, operatorId, mapVersion, ammoStock, barrierStock, workers, maxHp;
     float remaining, progress;
     Actor actors[6];
-    int32_t tiles[Cells], pathCounts[4], paths[4 * Cells];
+    int32_t tiles[Cells], pathCounts[4], paths[4 * Cells], appearance[Cells];
 };
 struct GameEvent { int32_t kind, actor, value; };
-static_assert(sizeof(GameConfig) == 104 && sizeof(Input) == 16 && sizeof(Actor) == 44);
-static_assert(sizeof(Snapshot) == 8644 && sizeof(GameEvent) == 12);
+static_assert(sizeof(GameConfig) == 108 && sizeof(Input) == 16 && sizeof(Actor) == 44);
+static_assert(sizeof(Snapshot) == 41796 && sizeof(GameEvent) == 12);
 
 API int InitializeGame(const GameConfig* config, int bytes);
 API int StartGame(uint32_t seed);
