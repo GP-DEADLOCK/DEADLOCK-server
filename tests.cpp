@@ -132,7 +132,6 @@ void play(int parallel) {
     config.biteDelay=3500;
     config.zombieSpeed=.1f;
     config.powerTime=.25f;
-    config.fuses=15;
     check(InitializeGame(&config,sizeof config) && StartGame(42),"start");
     auto s=snapshot();
     check(s.workers==(parallel?6:0) && s.phase==Search,"worker count");
@@ -156,7 +155,15 @@ void play(int parallel) {
         moveTo(0,0,left+2.5f);
         moveTo(0,1,7.5f);
     }
-    check(snapshot().fuses==15 && snapshot().phase==Gather,"all furniture, unique fuses");
+    check(snapshot().fuses==4 && snapshot().phase==Gather,"four unique fuses");
+    std::array<GameEvent,64> events{};
+    int empty=0, fuses=0;
+    while(int count=PollGameEvents(events.data(),int(events.size())))
+        for(int i=0;i<count;++i) {
+            if(events[i].kind==Empty) ++empty;
+            if(events[i].kind==Found) ++fuses;
+        }
+    check(empty==11 && fuses==4,"four finds and eleven empty searches");
     moveTo(0,0,13.5f);
     moveTo(0,1,12.5f);
     moveTo(1,1,12.5f);
@@ -175,7 +182,6 @@ void play(int parallel) {
     input(0,0,0,Use);
     tick(20);
     check(snapshot().phase==Escape && snapshot().actors[2].target==0,"generator completed");
-    std::array<GameEvent,64> events{};
     int completions=0;
     while(int count=PollGameEvents(events.data(),int(events.size())))
         for(int i=0;i<count;++i) if(events[i].kind==Powered) ++completions;
@@ -315,3 +321,4 @@ int main() try {
     std::cerr<<failure.what()<<'\n';
     return 1;
 }
+
